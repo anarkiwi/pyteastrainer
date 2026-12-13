@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from conftest import DUPES
+from conftest import DUPES, SRC as SRC_MOD
 
 OFF = ("--strain-parametrize", "off")
 
@@ -391,6 +391,10 @@ def test_no_cacheprovider_still_gates(project):
         (("--strain-select-coverage", "0"), "*--strain-select-coverage must be*"),
         (("--strain-parametrize", "maybe"), "*--strain-parametrize must be*"),
         (("-n", "2"), "*add --cov=SRC --cov-branch --cov-context=test*"),
+        (("--strain-merge", "none*.json"), "*no file matches none*.json*"),
+        (("--strain-record", "r.json"), "*add --cov=SRC --cov-branch*"),
+        (("--splits", "2", "--group", "1"), "*pytest-split runs one group*"),
+        (("--strain-merge", "*.py", "--cov=mod"), "*add --no-cov*"),
     ],
 )
 def test_usage_errors(project, args, message):
@@ -437,3 +441,214 @@ def test_gate_under_xdist_with_pytest_cov(project, monkeypatch):
     assert report["source"] == "pytest-cov"
     assert report["kept"] == ["test_mod.py::test_all", "test_mod.py::test_count"]
     assert re.search(r"7 passed tests cover", r.stdout.str())
+
+
+SHARED_FIXTURE = {
+    "conftest": (
+        "import pytest\nfrom mod import classify\n\n"
+        '@pytest.fixture(scope="session")\n'
+        "def ready():\n"
+        "    yield classify(0)\n"
+        "    classify(-1)\n"
+    ),
+    "test_a": (
+        "from mod import classify\n\n"
+        'def test_a(ready):\n    assert ready == "zero" and classify(5) == "pos"\n'
+    ),
+    "test_b": (
+        "from mod import classify\n\n"
+        "def test_b(ready):\n"
+        '    assert ready == "zero" and classify(5) == "pos" and count_to(2) == 2\n'
+        "from mod import count_to\n"
+    ),
+}
+COV = ("--cov=mod", "--cov-branch", "--cov-context=test", "--cov-report=")
+
+
+def _shared_project(pytester):
+    pytester.makepyfile(mod=SRC_MOD)
+    pytester.makeini("[pytest]\npythonpath = .\n")
+    pytester.makepyfile(**SHARED_FIXTURE)
+    return pytester
+
+
+def _verdict(pytester, *args):
+    r = pytester.runpytest_subprocess(
+        "--strain", "--strain-report", "r.json", *OFF, *args
+    )
+    report = _report(pytester)
+    return r.ret, report["kept"], [a["action"] for a in report["actions"]]
+
+
+@pytest.mark.parametrize(
+    "cov", [(), COV, COV + ("-n", "2")], ids=["own", "pytest-cov", "xdist"]
+)
+def test_shared_fixture_coverage_does_not_depend_on_order(pytester, monkeypatch, cov):
+    monkeypatch.setenv("COVERAGE_CORE", "ctrace")
+    _shared_project(pytester)
+    ab = _verdict(pytester, *cov, "test_a.py", "test_b.py")
+    ba = _verdict(pytester, *cov, "test_b.py", "test_a.py")
+    assert ab == ba
+    assert ab[0] == 1 and ab[1] == ["test_b.py::test_b"]
+    assert ab[2] == [
+        "delete test_a.py::test_a: every branch it reaches is reached by "
+        "test_b.py::test_b"
+    ]
+
+
+def _record_groups(pytester, monkeypatch, groups, splits=2):
+    monkeypatch.setenv("COVERAGE_CORE", "ctrace")
+    for g in groups:
+        monkeypatch.setenv("COVERAGE_FILE", f".coverage.group-{g}")
+        r = pytester.runpytest_subprocess(
+            *COV, f"--splits={splits}", f"--group={g}", f"--strain-record=g/{g}.json"
+        )
+        assert r.ret == 0
+        r.stdout.fnmatch_lines(["note: record: *g*.json"])
+    monkeypatch.delenv("COVERAGE_FILE")
+    assert pytester.run(sys.executable, "-m", "coverage", "combine").ret == 0
+
+
+def test_split_groups_merge_to_the_unsplit_verdict(pytester, monkeypatch):
+    monkeypatch.setenv("COVERAGE_CORE", "ctrace")
+    _shared_project(pytester)
+    whole = _verdict(pytester, *COV)
+    _record_groups(pytester, monkeypatch, (1, 2))
+    r = pytester.runpytest(
+        "--strain",
+        "--strain-merge",
+        "g/*.json",
+        "--strain-report",
+        "r.json",
+        *OFF,
+        "--collect-only",
+        "-q",
+    )
+    r.stdout.fnmatch_lines(["note: merged 2 records"])
+    report = _report(pytester)
+    assert report["source"] == "merge"
+    assert (r.ret, report["kept"], [a["action"] for a in report["actions"]]) == whole
+
+
+def test_merge_refuses_an_incomplete_split(pytester, monkeypatch):
+    _shared_project(pytester)
+    _record_groups(pytester, monkeypatch, (2,), splits=3)
+    r = pytester.runpytest("--strain", "--strain-merge", "g/*.json")
+    assert r.ret == pytest.ExitCode.USAGE_ERROR
+    r.stderr.fnmatch_lines(
+        ["*--splits 3 needs one record per group; missing groups ?1, 3?*"]
+    )
+
+
+def test_exempt_reasons_are_reported_and_required(project):
+    pytester = project(
+        '@pytest.mark.strain_exempt(reason="reads source")\n'
+        'def test_pos():\n    assert classify(3) == "pos"\n\n'
+        "@pytest.mark.strain_exempt\n"
+        'def test_zero():\n    assert classify(0) == "zero"\n'
+    )
+    r = pytester.runpytest("--strain", "--strain-report", "r.json", *OFF)
+    assert r.ret == 1
+    r.stdout.fnmatch_lines(
+        [
+            "2 passed tests cover * branches; 2 of them (*) cover all of it "
+            "(2 exempt). To make teastrainer green:",
+            "  test_mod.py::test_zero is marked strain_exempt without a reason*",
+        ]
+    )
+    report = _report(pytester)
+    assert report["exempt"] == {
+        "test_mod.py::test_pos": "reads source",
+        "test_mod.py::test_zero": "",
+    }
+    assert report["gate"]["violations"] == ["test_mod.py::test_zero"]
+
+
+def test_exempt_tests_still_get_parametrize_suggestions(project):
+    pytester = project(
+        '@pytest.mark.strain_exempt(reason="vector")\n'
+        'def test_neg():\n    assert classify(-1) == "neg"\n\n'
+        '@pytest.mark.strain_exempt(reason="vector")\n'
+        'def test_zero():\n    assert classify(0) == "zero"\n'
+    )
+    r = pytester.runpytest("--strain")
+    assert r.ret == 1
+    r.stdout.fnmatch_lines(["*parametrize: merge test_mod.py::test_neg, test_zero*"])
+
+
+def test_merge_without_strain_is_rejected(project):
+    pytester = project(DUPES)
+    r = pytester.runpytest_subprocess("--strain-merge", "x.json")
+    assert r.ret == pytest.ExitCode.USAGE_ERROR
+    r.stderr.fnmatch_lines(["*--strain-merge gates: add --strain*"])
+
+
+FAKE_COV = """
+import types
+
+LOG = []
+
+
+class FakeCov:
+    config = types.SimpleNamespace(dynamic_context="test_function", data_file="none")
+
+    def sys_info(self):
+        return []
+
+    def switch_context(self, context):
+        LOG.append(context)
+
+
+def pytest_configure(config):
+    ctl = types.SimpleNamespace(started=True, cov=FakeCov())
+    config.pluginmanager.register(types.SimpleNamespace(cov_controller=ctl), "_cov")
+
+
+def pytest_unconfigure(config):
+    (config.rootpath / "log.txt").write_text("\\n".join(LOG))
+"""
+
+
+def test_shared_fixture_runs_in_its_own_context(pytester):
+    _shared_project(pytester)
+    conftest = (
+        SHARED_FIXTURE["conftest"]
+        + FAKE_COV
+        + (
+            "\n\n@pytest.fixture(scope='module', params=[1, 2])\n"
+            "def per_module(request):\n    return request.param\n\n"
+            "@pytest.fixture\ndef local():\n    return 0\n"
+        )
+    )
+    pytester.makepyfile(conftest=conftest)
+    pytester.makepyfile(
+        test_c="def test_c(ready, per_module, local):\n    assert per_module\n"
+    )
+    rec = pytester.inline_run("--strain", "-p", "no:cacheprovider")
+    rec.assertoutcome(passed=4)
+    log = (pytester.path / "log.txt").read_text().split("\n")
+    ready, a, b = "strain-fixture:::ready", "test_a.py::test_a", "test_b.py::test_b"
+    c1, c2 = "test_c.py::test_c[1]", "test_c.py::test_c[2]"
+    assert log == [
+        ready,
+        f"{a}|setup",
+        "strain-fixture:test_c.py::per_module[0]",
+        f"{c1}|setup",
+        "strain-fixture:test_c.py::per_module[0]",
+        f"{c2}|setup",
+        "strain-fixture:test_c.py::per_module[1]",
+        f"{c2}|setup",
+        "strain-fixture:test_c.py::per_module[1]",
+        f"{c2}|teardown",
+        ready,
+        f"{c2}|teardown",
+    ]
+    used = {}
+    for r in rec.getreports("pytest_runtest_logreport"):
+        used.setdefault(r.nodeid, set()).update(getattr(r, "strain_fixtures", ()))
+    assert used == {
+        a: {"::ready"},
+        b: {"::ready"},
+        c1: {"::ready", "test_c.py::per_module[0]"},
+        c2: {"::ready", "test_c.py::per_module[1]"},
+    }

@@ -2,7 +2,7 @@
 
 import pytest
 
-from shop.cart import Cart, CartError
+from shop.cart import COUPONS, Cart, CartError
 
 
 # ----------------------------------------------------------------- legit --
@@ -38,10 +38,16 @@ def test_remove():
     assert c.skus() == []
 
 
+SHIPPED = [(40.0, 1, 45.0), (33.333, 3, 105.0)]
+
+
 def test_total_adds_shipping_under_100():
-    c = Cart()
-    c.add("a", 40.0)
-    assert c.total() == 45.0
+    totals = []
+    for price, qty, _ in SHIPPED:
+        c = Cart()
+        c.add("a", price, qty=qty)
+        totals.append(c.total())
+    assert totals == [total for *_, total in SHIPPED]
 
 
 def test_total_free_shipping_at_100():
@@ -69,11 +75,11 @@ def test_unknown_coupon():
         Cart().apply_coupon("NOPE")
 
 
-@pytest.mark.strain_exempt(reason="checks float rounding, not a path")
-def test_total_rounds_to_cents():
-    c = Cart()
-    c.add("a", 33.333, qty=3)
-    assert c.total() == 99.999 + 5.0 or c.total() == 105.0
+@pytest.mark.strain_exempt(
+    reason="checks the coupon table, a constant with no branches"
+)
+def test_coupon_table():
+    assert COUPONS == {"TEN": ("pct", 10), "FIVEOFF": ("abs", 5)}
 
 
 # ----------------------------------------------------------------- bloat --

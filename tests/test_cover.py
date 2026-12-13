@@ -163,6 +163,7 @@ def _db(tmp_path, arcs):
         ("t.py::a|run", {src: [2, 3, 9], tst: [1]}),
         ("t.py::b|run", {src: [9]}),
         ("t.py::gone|run", {src: [5]}),
+        (cover.SHARED + "::fx", {src: [4]}),
         ("", {src: [7]}),
     ]:
         data.set_context(ctx)
@@ -174,8 +175,15 @@ def _db(tmp_path, arcs):
     return str(tmp_path / "c.db")
 
 
-@pytest.mark.parametrize("arcs", [False, True])
-def test_load_lines_and_arcs(tmp_path, arcs):
+@pytest.mark.parametrize(
+    "arcs,shared,elements,where",
+    [
+        (False, None, 4, "src.py:1-3,9"),
+        (True, None, 4, "src.py:1-3,9"),
+        (True, {"t.py::b": ["::fx"], "t.py::gone": ["::fx"]}, 5, "src.py:1-4,9"),
+    ],
+)
+def test_load_lines_and_arcs(tmp_path, arcs, shared, elements, where):
     m = cover.load(
         _db(tmp_path, arcs),
         tests=["t.py::a", "t.py::b"],
@@ -183,12 +191,13 @@ def test_load_lines_and_arcs(tmp_path, arcs):
         exempt=["t.py::b"],
         keep_file=lambda p: not p.endswith("test_src.py"),
         root=str(tmp_path) + "/",
+        shared=shared,
     )
     assert m.branch is arcs and m.unit == ("branches" if arcs else "lines")
     assert m.tests == ["t.py::a", "t.py::b"]
     assert m.cost.tolist() == [2.0, 0.0] and m.exempt.tolist() == [False, True]
-    assert m.elements == 4 and m.a.shape[1] == 2
-    assert cover.ranges(m, np.unique(m.column)) == ["src.py:1-3,9"]
+    assert m.elements == elements and m.a.shape[1] == 2 + bool(shared)
+    assert cover.ranges(m, np.unique(m.column)) == [where]
 
 
 def test_context_nodeid_strips_only_pytest_cov_phases():

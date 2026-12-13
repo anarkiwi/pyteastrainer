@@ -23,6 +23,7 @@ from tqdm import tqdm
 
 PHASES = ("setup", "run", "teardown")
 ORDERS = (("count", "time"), ("time", "count"))
+SHARED = "strain-fixture:"
 
 
 @dataclass
@@ -99,6 +100,11 @@ def _unpack_lines(blobs: Sequence[bytes]) -> Tuple[np.ndarray, np.ndarray]:
     return row, pos - start[row]
 
 
+def _ranks(k: np.ndarray) -> np.ndarray:
+    """Position of each repeat within its group for ``np.repeat(..., k)``."""
+    return np.arange(k.sum()) - np.repeat(np.cumsum(k) - k, k)
+
+
 def load(
     data_file: str,
     *,
@@ -108,11 +114,14 @@ def load(
     keep_file: Optional[Callable[[str], bool]] = None,
     junit: Optional[str] = None,
     root: Optional[str] = None,
+    shared: Optional[Dict[str, Iterable[str]]] = None,
 ) -> Matrix:
     """Read a coverage.py database recorded with one dynamic context per test.
 
     Rows are restricted to ``tests`` (and to junit passes); files to ``keep_file``.
-    Elements are arcs when the database has arcs, else lines.
+    Elements are arcs when the database has arcs, else lines. ``shared`` maps a test to
+    the shared fixture instances it uses; each instance's ``SHARED`` context is credited
+    to every test that uses it, so its coverage does not depend on which test set it up.
     """
     with closing(sqlite3.connect(f"file:{data_file}?mode=ro", uri=True)) as con:
         ctx = con.execute("SELECT id, context FROM context").fetchall()
@@ -126,18 +135,28 @@ def load(
     times, bad = read_junit(junit) if junit else ({}, set())
     wanted = None if tests is None else set(tests)
     names = [context_nodeid(c) for _, c in ctx]
-    excluded = sorted({n for n in names if n and _nodeid_key(n) in bad})
+    own = [bool(n) and not n.startswith(SHARED) for n in names]
+    excluded = sorted({n for n, o in zip(names, own) if o and _nodeid_key(n) in bad})
     ok = [
-        bool(n) and (wanted is None or n in wanted) and _nodeid_key(n) not in bad
-        for n in names
+        o and (wanted is None or n in wanted) and _nodeid_key(n) not in bad
+        for n, o in zip(names, own)
     ]
-    test_names, tix = np.unique(
-        np.array([n for n, k in zip(names, ok) if k], dtype=object).astype(str),
-        return_inverse=True,
+    test_names = np.unique(
+        np.array([n for n, k in zip(names, ok) if k], dtype=object).astype(str)
     )
-    ctx_ids = np.array([i for i, _ in ctx], np.int64)
-    ctx_test = np.full(np.r_[0, ctx_ids].max() + 1, -1, np.int64)
-    ctx_test[ctx_ids[np.array(ok, bool)]] = tix.ravel()
+    index = {s: i for i, s in enumerate(test_names.tolist())}
+    users: Dict[str, List[int]] = {}
+    for t, keys in (shared or {}).items():
+        for k in keys if t in index else ():
+            users.setdefault(SHARED + k, []).append(index[t])
+    pairs = [
+        (cid, i)
+        for (cid, raw), n, k in zip(ctx, names, ok)
+        for i in ([index[n]] if k else users.get(raw, []))
+    ]
+    pc, pt = np.array(pairs, np.int64).reshape(-1, 2).T
+    order = np.argsort(pc, kind="stable")
+    pc, pt = pc[order], pt[order]
     fids = np.array([i for i, _ in files], np.int64)
     file_ok = np.zeros(np.r_[0, fids].max() + 1, bool)
     file_ok[fids] = [keep_file is None or keep_file(p) for _, p in files]
@@ -146,17 +165,23 @@ def load(
         paths[i] = os.path.relpath(p, root) if root and p.startswith(root) else p
 
     c = np.fromiter((r[0] for r in rows), np.int64, len(rows))
-    f = np.fromiter((r[1] for r in rows), np.int64, len(rows))
-    keep = (ctx_test[c] >= 0) & file_ok[f] if len(rows) else np.zeros(0, bool)
+    fdb = np.fromiter((r[1] for r in rows), np.int64, len(rows))
+    lo = np.searchsorted(pc, c, "left")
+    reps = (np.searchsorted(pc, c, "right") - lo) * file_ok[fdb]
+    live = np.flatnonzero(reps > 0)
     if branch:
-        arcs = np.array([r[2:] for r in rows], np.int64).reshape(-1, 2)[keep]
-        t, f = ctx_test[c[keep]], f[keep]
-        cols = np.column_stack([f, arcs])
-        line = np.where(arcs[:, 0] > 0, arcs[:, 0], np.abs(arcs[:, 1]))
+        er = live
+        arcs = np.array([rows[i][2:] for i in live], np.int64).reshape(-1, 2)
+        elem = np.column_stack([fdb[er], arcs])
+        eline = np.where(arcs[:, 0] > 0, arcs[:, 0], np.abs(arcs[:, 1]))
     else:
-        r, line = _unpack_lines([row[2] for row, k in zip(rows, keep) if k])
-        t, f = ctx_test[c[keep]][r], f[keep][r]
-        cols = np.column_stack([f, line])
+        r, eline = _unpack_lines([rows[i][2] for i in live])
+        er = live[r]
+        elem = np.column_stack([fdb[er], eline])
+    k = reps[er]
+    t = pt[np.repeat(lo[er], k) + _ranks(k)]
+    el = np.repeat(np.arange(len(er)), k)
+    cols, f, line = elem[el], fdb[er][el], eline[el]
     _, first, e = np.unique(cols, axis=0, return_index=True, return_inverse=True)
     e = e.ravel()
     n, ne = len(test_names), len(first)

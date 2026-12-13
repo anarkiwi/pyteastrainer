@@ -6,6 +6,8 @@ the exact minimal covering suite with ``cover`` and gates on every test outside 
 
 from __future__ import annotations
 
+import functools
+import glob
 import json
 import os
 import tempfile
@@ -37,8 +39,14 @@ NO_COVERAGE = (
     "or delete it"
 )
 EXEMPT_HINT = (
-    "If a test asserts something coverage can't see, mark it "
-    "@pytest.mark.strain_exempt(reason=...)."
+    "Before deleting a test, move any input or assertion it checks that the test "
+    "named instead does not into that test, as another row of a table it checks. "
+    "Another input through the same branches is never a reason for strain_exempt, "
+    "which is only for tests whose subject coverage cannot measure "
+    "(docs/adopting.md)."
+)
+NO_REASON = (
+    "is marked strain_exempt without a reason: give reason=... or remove the mark"
 )
 
 BASELINE_KEYS = ("accepted", "slow")
@@ -72,6 +80,18 @@ VALUED = {
         "F",
         "With --strain-select, least-runtime subset reaching this coverage fraction.",
     ),
+    "record": (
+        str,
+        None,
+        "FILE",
+        "Write this run's outcomes for a later --strain-merge (one CI shard).",
+    ),
+    "data": (
+        str,
+        ".coverage",
+        "FILE",
+        "With --strain-merge, the combined coverage database to gate on.",
+    ),
 }
 FLAGS = {
     "": "Record per-test coverage and fail when tests add no coverage.",
@@ -102,6 +122,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             help=text if default is None else f"{text} Default: {default}.",
         )
         parser.addini("strain_" + name, default="", help=text)
+    g.addoption(
+        "--strain-merge",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Gate on these --strain-record files and --strain-data instead of this run.",
+    )
     parser.addini("strain_source", type="linelist", help="Production source paths.")
     parser.addini("strain_lines", type="bool", default=False, help=FLAGS["-lines"])
 
@@ -146,13 +173,141 @@ def _n(count: int, unit: str) -> str:
     return f"{count:,} {_one(unit) if count == 1 else unit}"
 
 
+def _split(config: pytest.Config) -> Optional[Dict[str, int]]:
+    """pytest-split's ``--splits``/``--group`` when this run is one group of a split."""
+    splits = getattr(config.option, "splits", None)
+    group = getattr(config.option, "group", None)
+    return None if not splits else {"splits": int(splits), "group": int(group or 0)}
+
+
+def check_splits(records: Dict[Path, dict]) -> None:
+    """Records of a pytest-split run must hold every group of one split exactly once."""
+    split = {p: d.get("split") for p, d in records.items()}
+    if not any(split.values()):
+        return
+    if not all(split.values()) or len({s["splits"] for s in split.values()}) > 1:
+        raise pytest.UsageError(
+            "--strain-merge: records mix pytest-split runs with different --splits "
+            "or unsplit runs: " + ", ".join(f"{p.name}: {s}" for p, s in split.items())
+        )
+    n = next(iter(split.values()))["splits"]
+    groups = Counter(s["group"] for s in split.values())
+    missing = sorted(set(range(1, n + 1)) - set(groups))
+    twice = sorted(g for g, c in groups.items() if c > 1)
+    if missing or twice:
+        raise pytest.UsageError(
+            f"--strain-merge: pytest-split --splits {n} needs one record per group; "
+            f"missing groups {missing}, repeated groups {twice}"
+        )
+
+
 def _matrix_path(config: pytest.Config) -> Optional[Path]:
     cache = getattr(config, "cache", None)
     return None if cache is None else cache.mkdir("pyteastrainer") / "matrix.npz"
 
 
+def _pytest_cov_of(config: pytest.Config) -> Optional[coverage.Coverage]:
+    plug = config.pluginmanager.getplugin("_cov")
+    return getattr(getattr(plug, "cov_controller", None), "cov", None)
+
+
+class Recorder:
+    """Runs where the tests run. Each shared (non-function) fixture instance records
+    into its own ``cover.SHARED`` context, and every report names the instances its
+    test uses and its exemption reason, so the controller can credit a shared fixture's
+    coverage to every test that uses it rather than to whichever test set it up.
+    """
+
+    def __init__(self, config: pytest.Config) -> None:
+        self.config = config
+        self.own: Optional[coverage.Coverage] = None
+        self.current = ""
+        self.active: Dict[int, str] = {}
+
+    def _cov(self) -> Optional[coverage.Coverage]:
+        if self.own is not None:
+            return self.own
+        plug = self.config.pluginmanager.getplugin("_cov")
+        ctl = getattr(plug, "cov_controller", None)
+        return ctl.cov if getattr(ctl, "started", False) else None
+
+    def _switch(self, context: str) -> None:
+        cov = self._cov()
+        if cov is not None:
+            cov.switch_context(context)
+
+    def _enter(self, item: pytest.Item, when: str) -> None:
+        self.current = item.nodeid if self.own else f"{item.nodeid}|{when}"
+        if self.own is not None:
+            self.own.switch_context(self.current)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_setup(self, item: pytest.Item) -> None:
+        self._enter(item, "setup")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_call(self, item: pytest.Item) -> None:
+        self._enter(item, "run")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_teardown(self, item: pytest.Item) -> None:
+        self._enter(item, "teardown")
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self):
+        try:
+            return (yield)
+        finally:
+            self.current = ""
+            if self.own is not None:
+                self.own.switch_context("")
+
+    @staticmethod
+    def key(fixturedef, request) -> str:
+        param = f"[{request.param_index}]" if hasattr(request, "param") else ""
+        return f"{request.node.nodeid}::{fixturedef.argname}{param}"
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        if fixturedef.scope == "function" or not self.current or self._cov() is None:
+            return (yield)
+        context = cover.SHARED + self.key(fixturedef, request)
+        self.active[id(fixturedef)] = context[len(cover.SHARED) :]
+        self._switch(context)
+        try:
+            return (yield)
+        finally:
+            self._switch(self.current)
+            fixturedef.addfinalizer(functools.partial(self._switch, context))
+
+    def pytest_fixture_post_finalizer(self, fixturedef, request) -> None:
+        del request
+        if self.active.pop(id(fixturedef), None) is not None:
+            self._switch(self.current)
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item: pytest.Item, call):
+        del call
+        report = yield
+        info = getattr(item, "_fixtureinfo", None)
+        defs = getattr(info, "name2fixturedefs", {})
+        keys = {
+            self.active[id(fd)]
+            for name in getattr(item, "fixturenames", ())
+            for fd in defs.get(name, ())
+            if id(fd) in self.active
+        }
+        if keys:
+            report.strain_fixtures = sorted(keys)
+        mark = item.get_closest_marker("strain_exempt")
+        if mark is not None:
+            reason = mark.kwargs.get("reason", mark.args[0] if mark.args else "")
+            report.strain_exempt = str(reason or "")
+        return report
+
+
 class Gate:
-    """Controller-side recorder, solver and gate."""
+    """Controller-side solver and gate; records this run's outcomes, or merges shards'."""
 
     def __init__(self, config: pytest.Config) -> None:
         self.config = config
@@ -162,16 +317,23 @@ class Gate:
         self.durations: Dict[str, float] = defaultdict(float)
         self.passed: set = set()
         self.bad: set = set()
-        self.exempt: set = set()
+        self.exempt: Dict[str, str] = {}
+        self.fixtures: Dict[str, set] = defaultdict(set)
+        self.recorder: Optional[Recorder] = None
         self.report: Optional[dict] = None
         self.lines: List[tuple] = []
         self.notes: List[str] = []
         self.red = False
 
+    def _merging(self) -> bool:
+        return bool(self.config.getoption("--strain-merge"))
+
+    def _gating(self) -> bool:
+        return bool(self.config.getoption("--strain"))
+
     def _pytest_cov(self) -> Optional[coverage.Coverage]:
-        plug = self.config.pluginmanager.getplugin("_cov")
-        cov = getattr(getattr(plug, "cov_controller", None), "cov", None)
-        if cov is None:
+        cov = _pytest_cov_of(self.config)
+        if cov is None or self._merging():
             return None
         if not (
             self.config.getoption("cov_context", None) == "test"
@@ -192,6 +354,9 @@ class Gate:
 
     def pytest_sessionstart(self) -> None:
         clear_cache()
+        if self._merging():
+            self.source = "merge"
+            return
         if self._pytest_cov() is not None:
             self.source = "pytest-cov"
             return
@@ -214,28 +379,24 @@ class Gate:
         self.cov.set_option("run:core", "ctrace")
         self.cov.start()
         self.cov.switch_context("")
-
-    @pytest.hookimpl(wrapper=True)
-    def pytest_runtest_protocol(self, item: pytest.Item):
-        if self.cov is not None:
-            self.cov.switch_context(item.nodeid)
-        try:
-            return (yield)
-        finally:
-            if self.cov is not None:
-                self.cov.switch_context("")
+        if self.recorder is not None:
+            self.recorder.own = self.cov
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         nid = report.nodeid
         self.durations[nid] += report.duration
-        if "strain_exempt" in report.keywords:
-            self.exempt.add(nid)
+        reason = getattr(report, "strain_exempt", None)
+        if reason is not None:
+            self.exempt[nid] = reason
+        self.fixtures[nid].update(getattr(report, "strain_fixtures", ()))
         if report.failed or report.skipped or hasattr(report, "wasxfail"):
             self.bad.add(nid)
         elif report.when == "call":
             self.passed.add(nid)
 
     def _data_path(self) -> Optional[Path]:
+        if self._merging():
+            return _resolve(self.config, _opt(self.config, "data"))
         if self.cov is not None:
             self.cov.stop()
             self.cov.save()
@@ -258,8 +419,44 @@ class Gate:
         doc = json.loads(path.read_text(encoding="utf-8"))
         return {k: set(doc.get(k, [])) for k in BASELINE_KEYS}
 
+    def _write_record(self) -> None:
+        path = _resolve(self.config, _opt(self.config, "record"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {
+            "version": __version__,
+            "passed": sorted(self.passed),
+            "bad": sorted(self.bad),
+            "exempt": dict(sorted(self.exempt.items())),
+            "durations": dict(sorted(self.durations.items())),
+            "fixtures": {t: sorted(k) for t, k in sorted(self.fixtures.items()) if k},
+            "split": _split(self.config),
+        }
+        path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+        self.notes.append(f"record: {path}")
+
+    def _merge_records(self) -> None:
+        paths = merge_paths(self.config)
+        records = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
+        self.passed, self.bad, self.exempt = set(), set(), {}
+        self.durations, self.fixtures = defaultdict(float), defaultdict(set)
+        for doc in records:
+            self.passed.update(doc["passed"])
+            self.bad.update(doc["bad"])
+            self.exempt.update(doc["exempt"])
+            for t, d in doc["durations"].items():
+                self.durations[t] = max(self.durations[t], d)
+            for t, keys in doc["fixtures"].items():
+                self.fixtures[t].update(keys)
+        self.notes.append(f"merged {len(paths)} records")
+
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
-        self._gate(session, self._data_path())
+        data = self._data_path()
+        if _opt(self.config, "record"):
+            self._write_record()
+        if self._merging():
+            self._merge_records()
+        if self._gating():
+            self._gate(session, data)
 
     def _gate(self, session: pytest.Session, path: Optional[Path]) -> None:
         cfg = self.config
@@ -274,6 +471,7 @@ class Gate:
             exempt=self.exempt,
             keep_file=lambda p: not _looks_like_test_file(p),
             root=str(cfg.rootpath) + os.sep,
+            shared=self.fixtures,
         )
         baseline = self._baseline()
         base = baseline or {k: set() for k in BASELINE_KEYS}
@@ -291,17 +489,31 @@ class Gate:
             slow,
         )
         kept = sol.selected
-        no_cov = sorted(passed - set(m.tests) - self.exempt)
-        actions = self._actions(m, kept, slow, limit, passed) + [
-            {
-                "nodeid": t,
-                "kind": "no_coverage",
-                "action": f"{t} {NO_COVERAGE}",
-                "because_of": [],
-                "elements": 0,
-            }
-            for t in no_cov
-        ]
+        no_cov = sorted(passed - set(m.tests) - set(self.exempt))
+        actions = (
+            self._actions(m, kept, slow, limit, passed)
+            + [
+                {
+                    "nodeid": t,
+                    "kind": "no_coverage",
+                    "action": f"{t} {NO_COVERAGE}",
+                    "because_of": [],
+                    "elements": 0,
+                }
+                for t in no_cov
+            ]
+            + [
+                {
+                    "nodeid": t,
+                    "kind": "exempt_reason",
+                    "action": f"{t} {NO_REASON}",
+                    "because_of": [],
+                    "elements": 0,
+                }
+                for t in sorted(passed)
+                if t in self.exempt and not self.exempt[t].strip()
+            ]
+        )
         mode = _opt(cfg, "parametrize")
         merges = (
             []
@@ -309,7 +521,7 @@ class Gate:
             else [
                 {"members": members, "code": code}
                 for members, code in parametrize_groups(
-                    cfg.rootpath, [t for t, k in zip(m.tests, kept & ~m.exempt) if k]
+                    cfg.rootpath, [t for t, k in zip(m.tests, kept) if k]
                 )
             ]
         )
@@ -361,6 +573,7 @@ class Gate:
             "actions": actions,
             "parametrize": merges,
             "no_coverage": no_cov,
+            "exempt": {t: self.exempt[t] for t in sorted(passed) if t in self.exempt},
             "slow": speed,
             "kept": [t for t, k in zip(m.tests, kept) if k],
         }
@@ -476,10 +689,13 @@ class Gate:
     def _render(self, m, passed, sol, actions, speed, merges) -> None:
         unit, kept, out = m.unit, sol.selected, self.lines
         km, ks, fs = int(kept.sum()), _s(m.cost[kept].sum()), _s(m.cost.sum())
+        ne = len(passed & set(self.exempt))
         out.append(
             (
                 f"{len(passed):,} passed tests cover {_n(m.elements, unit)}; {km:,} of them "
-                f"({ks} of {fs}) cover all of it."
+                f"({ks} of {fs}) cover all of it"
+                + (f" ({ne:,} exempt)" if ne else "")
+                + "."
                 + (" To make teastrainer green:" if self.red else ""),
                 {},
             )
@@ -508,7 +724,7 @@ class Gate:
             )
             out.extend((f"      {line}", {}) for line in g["code"].splitlines())
         accepted = len(actions) - len(todo)
-        if any(a["kind"] != "slow" for a in todo):
+        if any(a["kind"] not in ("slow", "exempt_reason") for a in todo):
             also = f" and the {accepted} baseline-accepted tests" if accepted else ""
             out.append(
                 (
@@ -522,11 +738,11 @@ class Gate:
                 (f"{accepted} flagged tests remain, all accepted in the baseline", {})
             )
         elif not self.red:
-            free = len(m.tests) - int(m.exempt.sum())
+            free = len(m.tests) - ne
             out.append(
                 (
                     f"every one of the {free:,} tests covers something no other test does"
-                    + (f" ({int(m.exempt.sum())} exempt)" if m.exempt.any() else ""),
+                    + (f" ({ne} exempt)" if ne else ""),
                     {"green": True},
                 )
             )
@@ -614,7 +830,35 @@ def pytest_configure(config: pytest.Config) -> None:
         "counts toward coverage and can make other tests redundant.",
     )
     strain, select = config.getoption("--strain"), config.getoption("--strain-select")
-    if not (strain or select):
+    record, merge = _opt(config, "record"), config.getoption("--strain-merge")
+    if merge and not strain:
+        raise pytest.UsageError("--strain-merge gates: add --strain")
+    if (
+        merge
+        and getattr(config.option, "cov_source", None)
+        and not getattr(config.option, "no_cov", False)
+    ):
+        raise pytest.UsageError(
+            "--strain-merge reads combined coverage, which pytest-cov would erase: "
+            "add --no-cov"
+        )
+    if merge and not merge_paths(config):
+        raise pytest.UsageError(f"--strain-merge: no file matches {' '.join(merge)}")
+    if merge:
+        check_splits(
+            {p: json.loads(p.read_text(encoding="utf-8")) for p in merge_paths(config)}
+        )
+    if strain and not merge and _split(config):
+        raise pytest.UsageError(
+            "pyteastrainer: pytest-split runs one group, and a group cannot be gated "
+            "alone. Record each group with --strain-record FILE (no --strain), combine "
+            "the coverage, then gate once with --strain --strain-merge 'FILES'; "
+            "see docs/sharding.md"
+        )
+    if (strain and not merge) or record:
+        recorder = Recorder(config)
+        config.pluginmanager.register(recorder, "pyteastrainer_recorder")
+    if not (strain or select or record):
         return
     if _opt(config, "order") not in {",".join(o) for o in cover.ORDERS}:
         raise pytest.UsageError("--strain-order must be count,time or time,count")
@@ -624,14 +868,27 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError("--strain-select-coverage must be in (0, 1]")
     if select:
         config.pluginmanager.register(Selector(config), "pyteastrainer_select")
-    if not strain or hasattr(config, "workerinput"):
+    if not (strain or record) or hasattr(config, "workerinput"):
         return
     distributed = getattr(config.option, "numprocesses", None) or (
         getattr(config.option, "dist", "no") != "no"
     )
-    if distributed and not getattr(config.option, "cov_source", None):
+    traced = getattr(config.option, "cov_source", None)
+    if (distributed and not merge or record) and not traced:
         raise pytest.UsageError(
-            "pyteastrainer: with -n, record coverage through pytest-cov: "
-            "add --cov=SRC --cov-branch --cov-context=test"
+            "pyteastrainer: with -n or --strain-record, record coverage through "
+            "pytest-cov: add --cov=SRC --cov-branch --cov-context=test"
         )
-    config.pluginmanager.register(Gate(config), "pyteastrainer_gate")
+    gate = Gate(config)
+    gate.recorder = config.pluginmanager.get_plugin("pyteastrainer_recorder")
+    config.pluginmanager.register(gate, "pyteastrainer_gate")
+
+
+def merge_paths(config: pytest.Config) -> List[Path]:
+    """Record files named by ``--strain-merge`` globs, resolved against the rootdir."""
+    found = {
+        Path(p)
+        for pattern in config.getoption("--strain-merge") or ()
+        for p in glob.glob(str(_resolve(config, pattern)))
+    }
+    return sorted(found)
