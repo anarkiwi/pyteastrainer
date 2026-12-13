@@ -12,7 +12,7 @@ Each shard records outcomes and coverage, and does not gate:
 ```
 COVERAGE_FILE=.coverage.group-$G pytest -n auto \
   --cov=SRC --cov-branch --cov-context=test \
-  --splits $N --group $G --strain-record strain/group-$G.json
+  --splits $N --group $G --strain-record=strain/group-$G.json
 ```
 
 Keep `.coverage.group-$G` and `strain/group-$G.json` from every shard as job
@@ -20,10 +20,16 @@ artifacts. Then gate in one job, from a checkout of the same commit:
 
 ```
 coverage combine .coverage.group-*
-pytest --no-cov --strain --strain-merge 'strain/group-*.json' --collect-only -q
+pytest --no-cov --strain --strain-merge='strain/group-*.json' --collect-only -q
 ```
 
-`--strain-data FILE` names the combined database when it is not `.coverage`.
+`--strain-data=FILE` names the combined database when it is not `.coverage`.
+Write path options with `=`. pytest picks the rootdir and config file from
+the path-like words on the command line before plugins parse their options, so
+`--strain-data /shards/.coverage` roots the run at `/` and loses the project's
+configuration, baseline included. pyteastrainer refuses a path given that way
+when it lies outside the directory pytest runs in.
+
 Every gate option (`strain_baseline`, `--strain-report`, `strain_parametrize`)
 applies to the merge run. The merge run collects only to load the
 configuration and read test source for duplicate and parametrize detection, so

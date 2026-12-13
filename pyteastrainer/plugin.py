@@ -100,6 +100,27 @@ FLAGS = {
     "-warn-only": "Report but never change the exit status.",
     "-select": "Deselect tests outside the optimal suite of the last --strain recording.",
 }
+PATH_OPTIONS = {"--strain-merge", "--strain-source"} | {
+    "--strain-" + name.replace("_", "-")
+    for name, (_, _, metavar, _) in VALUED.items()
+    if metavar == "FILE"
+}
+
+
+def check_spaced_paths(config: pytest.Config) -> None:
+    """pytest finds the rootdir and config file from the path-like words on the command
+    line before plugins parse their options, so ``--strain-data /elsewhere/.coverage``
+    roots the run at a common ancestor and loses the project's configuration."""
+    args = [str(a) for a in config.invocation_params.args]
+    here = config.invocation_params.dir.resolve()
+    for opt, value in zip(args, args[1:]):
+        path = (here / value).resolve()
+        if opt in PATH_OPTIONS and path.exists() and not path.is_relative_to(here):
+            raise pytest.UsageError(
+                f"pyteastrainer: write {opt}={value}. pytest reads '{opt} {value}' "
+                f"as a test path when it picks the rootdir and config file, so this "
+                f"run is rooted at {config.rootpath}"
+            )
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -830,6 +851,8 @@ def pytest_configure(config: pytest.Config) -> None:
         "counts toward coverage and can make other tests redundant.",
     )
     strain, select = config.getoption("--strain"), config.getoption("--strain-select")
+    if not hasattr(config, "workerinput"):
+        check_spaced_paths(config)
     record, merge = _opt(config, "record"), config.getoption("--strain-merge")
     if merge and not strain:
         raise pytest.UsageError("--strain-merge gates: add --strain")

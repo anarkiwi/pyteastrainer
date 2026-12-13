@@ -404,6 +404,18 @@ def test_usage_errors(project, args, message):
     r.stderr.fnmatch_lines([message])
 
 
+@pytest.mark.parametrize("option", ["--strain-data", "--strain-merge"])
+def test_a_spaced_path_outside_the_project_is_rejected(project, option, tmp_path):
+    pytester = project(DUPES)
+    outside = tmp_path / "r.json"
+    outside.write_text("{}")
+    r = pytester.runpytest_subprocess("--strain", option, str(outside))
+    assert r.ret == pytest.ExitCode.USAGE_ERROR
+    r.stderr.fnmatch_lines([f"*write {option}={outside}.*"])
+    r = pytester.runpytest_subprocess("--strain", f"{option}={outside}", "--co")
+    assert "write" not in r.stderr.str()
+
+
 def test_pytest_cov_without_contexts_is_rejected(project):
     pytester = project(DUPES)
     r = pytester.runpytest_subprocess("--strain", "--cov=mod")
