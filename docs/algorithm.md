@@ -8,6 +8,17 @@ arcs, else lines, restricted to production files (test files, `conftest.py`,
 site-packages and the plugin are excluded). A test's duration `d_t` is the sum
 of its setup, call and teardown report durations.
 
+A fixture wider than function scope runs once for many tests, so the test
+that happens to set it up would otherwise be credited with its coverage, and
+that test depends on file order, `-n` and how the suite is split. Each instance
+of such a fixture (scope node, name, parameter index) therefore records into
+its own context `strain-fixture:<node>::<name>[<i>]`, switched on in
+`pytest_fixture_setup` and again by a finalizer registered after setup, which
+runs before the fixture's own teardown. Every report carries the instances
+its test uses. Loading joins each instance context to all of its users, so a
+row is the test's own arcs plus the arcs of every shared fixture it uses,
+whatever ran first.
+
 Line data is decoded without per-row Python loops: the numbits blobs of all
 rows are concatenated, unpacked once with
 `np.unpackbits(..., bitorder="little")`, and bit positions are mapped back to
@@ -107,7 +118,7 @@ among fast tests reaches: `A[t] ∧ ¬(A[fast].sum(0) > 0)`, decoded to ranges.
 
 ## Parametrize detection
 
-Kept, non-exempt, unparametrized test functions are grouped by
+Kept unparametrized test functions, exempt ones included, are grouped by
 (module, class scope, argument list, shape fingerprint). The shape fingerprint
 is the body with docstrings dropped, single-use temporaries inlined, locally
 bound names alpha-renamed, and constants replaced by their type. Within a
@@ -122,6 +133,9 @@ form, and old function names become the `ids`.
 `--strain-baseline FILE` lists accepted redundant and slow tests; a solver
 stage minimises the kept baseline tests, so accepted tests are dropped
 in preference to new ones and only findings outside the baseline fail.
+`--strain-merge` replaces the run's outcomes by the union of shard records
+(durations take the maximum) and gates on a combined database; see
+[sharding.md](sharding.md).
 `python -m pyteastrainer.cover .coverage --junit junit.xml --pareto 0.95,0.99`
 runs the solver offline on a recorded database.
 

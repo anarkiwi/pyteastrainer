@@ -6,3 +6,4 @@ strain-report.json
 build/
 dist/
 .claude/
+.venv/
