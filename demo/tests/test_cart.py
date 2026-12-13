@@ -146,3 +146,8 @@ def test_total_param(price, expected):
     c = Cart()
     c.add("a", price)
     assert c.total() == expected
+
+
+def test_remove_reports_the_missing_sku():
+    with pytest.raises(CartError, match="no such sku: zzz"):
+        Cart().remove("zzz")

@@ -13,7 +13,7 @@ pytest --strain
 
 ```
 ============================== pyteastrainer: RED ==============================
-25 passed tests cover 41 branches; 9 of them (0.01 s of 0.02 s) cover all of it (1 exempt). To make teastrainer green:
+26 passed tests cover 41 branches; 9 of them (0.01 s of 0.02 s) cover all of it (1 exempt). To make teastrainer green:
   delete tests/test_cart.py::test_total_adds_shipping_under_100: same branches as tests/test_cart.py::test_total_with_shipping_medium
   delete tests/test_cart.py::test_coupon_is_stored: every branch it reaches is reached by tests/test_cart.py::test_pct_coupon
   drop cases [0-1.0], [1--1.0] from the parametrize of tests/test_cart.py::test_add_rejects: ...
