@@ -164,6 +164,26 @@ def fingerprint_for(root: Path, nodeid: str) -> Optional[str]:
     return None if fn is None else fingerprint(fn)
 
 
+CHECK_PREFIXES = ("raises", "warns", "expect", "check", "verify", "fail")
+
+
+def asserts(root: Path, nodeid: str) -> bool:
+    """Whether the test function makes a check: an ``assert`` statement, or a call whose
+    name holds ``assert`` or starts with one of ``CHECK_PREFIXES``. A test whose source
+    cannot be read counts as checking."""
+    fn = _function(root, nodeid)
+    if fn is None:
+        return True
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert):
+            return True
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func).rpartition(".")[2].lower()
+            if "assert" in name or name.startswith(CHECK_PREFIXES):
+                return True
+    return False
+
+
 def _param_name(node: ast.AST, parents: dict, taken: set) -> str:
     parent = parents.get(id(node))
     name = parent.arg if isinstance(parent, ast.keyword) else None

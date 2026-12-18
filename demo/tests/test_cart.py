@@ -76,7 +76,7 @@ def test_unknown_coupon():
 
 
 @pytest.mark.strain_exempt(
-    reason="checks the coupon table, a constant with no branches"
+    kind="source", reason="checks the coupon table, a constant with no branches"
 )
 def test_coupon_table():
     assert COUPONS == {"TEN": ("pct", 10), "FIVEOFF": ("abs", 5)}
