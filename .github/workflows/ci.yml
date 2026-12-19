@@ -34,6 +34,13 @@ jobs:
       - run: pip install -e .[test]
       - name: plugin tests
         run: pytest -n auto --cov
+      - name: the gate on its own suite
+        if: matrix.python == '3.12'
+        run: >
+          pytest -n auto -o addopts= --cov --cov-branch --cov-context=test
+          --cov-report= --cov-fail-under=0 --strain --strain-cases=function
+          --strain-parametrize=warn --strain-baseline=.strain-baseline.json
+          --strain-strict-baseline
       - name: demo suite must fail the gate
         working-directory: demo
         run: |

@@ -47,12 +47,15 @@ def test_red_lists_actions_and_deleting_them_turns_green(project):
             "*pyteastrainer: RED*",
             "7 passed tests cover * branches; 2 of them (* of *) cover all of it. "
             "To make teastrainer green:",
-            "  delete test_mod.py::test_cases (all 2 cases): every branch they reach "
-            "is reached by test_mod.py::test_all",
-            "  delete test_mod.py::test_count_zero: every branch it reaches is reached "
-            "by test_mod.py::test_count",
-            "  delete test_mod.py::test_neg: every branch it reaches is reached by "
-            "test_mod.py::test_all",
+            "  redundant by coverage: test_mod.py::test_cases (all 2 cases): every "
+            "branch they reach is reached by test_mod.py::test_all; fold what it "
+            "asserts into test_mod.py::test_all, then delete it",
+            "  redundant by coverage: test_mod.py::test_count_zero: every branch it "
+            "reaches is reached by test_mod.py::test_count; fold what it asserts into "
+            "test_mod.py::test_count, then delete it",
+            "  redundant by coverage: test_mod.py::test_neg: every branch it reaches is "
+            "reached by test_mod.py::test_all; fold what it asserts into "
+            "test_mod.py::test_all, then delete it",
             "Removing these leaves a suite with the same coverage, 2 tests, *",
             "speed (advisory)*",
         ]
@@ -88,7 +91,10 @@ def test_duplicate_action(project):
     r = pytester.runpytest("--strain", *OFF)
     assert r.ret == 1
     r.stdout.fnmatch_lines(
-        ["  delete test_mod.py::test_pos* (duplicate of test_mod.py::test_pos*)"]
+        [
+            "  redundant by coverage: test_mod.py::test_pos* (duplicate of "
+            "test_mod.py::test_pos*); delete it"
+        ]
     )
 
 
@@ -107,8 +113,9 @@ def test_neg_pos():
     assert r.ret == 1
     r.stdout.fnmatch_lines(
         [
-            "  delete test_mod.py::test_*: its * branches are all reached by "
-            "test_mod.py::test_* (*), test_mod.py::test_* (*)",
+            "  redundant by coverage: test_mod.py::test_*: its * branches are all "
+            "reached by test_mod.py::test_* (*), test_mod.py::test_* (*); fold what it "
+            "asserts into those tests, then delete it",
         ]
     )
 
@@ -120,7 +127,11 @@ def test_same_coverage_different_body(project):
     )
     r = pytester.runpytest("--strain", *OFF)
     r.stdout.fnmatch_lines(
-        ["*delete test_mod.py::test_?: same branches as test_mod.py::test_?"]
+        [
+            "*redundant by coverage: test_mod.py::test_?: same branches as "
+            "test_mod.py::test_?; fold what it asserts into test_mod.py::test_?, "
+            "then delete it"
+        ]
     )
 
 
@@ -145,25 +156,37 @@ def test_no_coverage_test_is_a_violation(project):
 def test_exempt_test_with_no_coverage_is_kept(project):
     pytester = project(
         'def test_pos():\n    assert classify(1) == "pos"\n'
-        '@pytest.mark.strain_exempt(reason="reads source")\n'
+        '@pytest.mark.strain_exempt(kind="source", reason="reads source")\n'
         "def test_nothing():\n    assert True\n"
     )
     r = pytester.runpytest("--strain", "--strain-report", "r.json")
     assert r.ret == 0
     report = _report(pytester)
     assert report["no_coverage"] == [] and report["gate"]["passed"]
+    assert report["metrics"]["exempt_by_kind"] == {"source": 1}
+    assert report["exempt_kind"] == {"test_mod.py::test_nothing": "source"}
 
 
 def test_exempt_twin_makes_the_copy_redundant(project):
     pytester = project(
         DUPES.replace(
-            "def test_pos():", '@pytest.mark.strain_exempt(reason="x")\ndef test_pos():'
+            "def test_pos():",
+            '@pytest.mark.strain_exempt(kind="value", reason="x")\ndef test_pos():',
         )
     )
     r = pytester.runpytest("--strain", "--strain-report", "r.json", *OFF)
     assert r.ret == 1
-    assert _report(pytester)["kept"] == ["test_mod.py::test_pos"]
-    r.stdout.fnmatch_lines(["*delete test_mod.py::test_positive_number (duplicate of*"])
+    report = _report(pytester)
+    assert report["kept"] == ["test_mod.py::test_pos"]
+    (action,) = report["actions"]
+    assert action["because_of_exempt"] == ["test_mod.py::test_pos"]
+    r.stdout.fnmatch_lines(
+        [
+            "*redundant by coverage: test_mod.py::test_positive_number (duplicate of "
+            "test_mod.py::test_pos); delete it (test_mod.py::test_pos is kept by "
+            "strain_exempt)"
+        ]
+    )
 
 
 def test_failed_and_xfailed_tests_are_ignored(project):
@@ -290,8 +313,8 @@ def test_zero_pos():
             "  too slow: test_mod.py::test_slow_only_count takes * > max 0.20 s; only slow "
             "tests reach mod.py:10-13 — write a test under 0.20 s that reaches these, "
             "then delete test_mod.py::test_slow_only_count",
-            "  delete test_mod.py::test_slow_but_replaceable (exceeds max time): same "
-            "branches as test_mod.py::test_fast_neg",
+            "  redundant by coverage: test_mod.py::test_slow_but_replaceable (exceeds "
+            "max time): same branches as test_mod.py::test_fast_neg; *",
         ]
     )
     report = _report(pytester)
@@ -373,7 +396,7 @@ def test_lines_mode_and_ini(project):
     r.stdout.fnmatch_lines(
         ["2 passed tests cover 3 lines; 1 of them*", "  ... 1 more*"]
     )
-    assert "delete" not in r.stdout.str()
+    assert "redundant by coverage:" not in r.stdout.str()
 
 
 def test_no_cacheprovider_still_gates(project):
@@ -447,7 +470,10 @@ def test_gate_under_xdist_with_pytest_cov(project, monkeypatch):
     )
     assert r.ret == 1
     r.stdout.fnmatch_lines(
-        ["*pyteastrainer: RED*", "*delete test_mod.py::test_count_zero*"]
+        [
+            "*pyteastrainer: RED*",
+            "*redundant by coverage: test_mod.py::test_count_zero*",
+        ]
     )
     report = _report(pytester)
     assert report["source"] == "pytest-cov"
@@ -503,8 +529,9 @@ def test_shared_fixture_coverage_does_not_depend_on_order(pytester, monkeypatch,
     assert ab == ba
     assert ab[0] == 1 and ab[1] == ["test_b.py::test_b"]
     assert ab[2] == [
-        "delete test_a.py::test_a: every branch it reaches is reached by "
-        "test_b.py::test_b"
+        "redundant by coverage: test_a.py::test_a: every branch it reaches is reached "
+        "by test_b.py::test_b; fold what it asserts into test_b.py::test_b, then "
+        "delete it"
     ]
 
 
@@ -554,33 +581,38 @@ def test_merge_refuses_an_incomplete_split(pytester, monkeypatch):
 
 def test_exempt_reasons_are_reported_and_required(project):
     pytester = project(
-        '@pytest.mark.strain_exempt(reason="reads source")\n'
+        '@pytest.mark.strain_exempt(kind="value", reason="the label")\n'
         'def test_pos():\n    assert classify(3) == "pos"\n\n'
-        "@pytest.mark.strain_exempt\n"
-        'def test_zero():\n    assert classify(0) == "zero"\n'
+        'def test_pos_too():\n    assert classify(4) == "pos"\n\n'
+        '@pytest.mark.strain_exempt(kind="value")\n'
+        'def test_pos_again():\n    assert classify(5) == "pos"\n'
     )
     r = pytester.runpytest("--strain", "--strain-report", "r.json", *OFF)
     assert r.ret == 1
     r.stdout.fnmatch_lines(
         [
-            "2 passed tests cover * branches; 2 of them (*) cover all of it "
-            "(2 exempt). To make teastrainer green:",
-            "  test_mod.py::test_zero is marked strain_exempt without a reason*",
+            "3 passed tests cover * branches; 2 of them (*) cover all of it "
+            "(2 exempt, 67%). To make teastrainer green:",
+            "  test_mod.py::test_pos_again is marked strain_exempt without a reason*",
         ]
     )
     report = _report(pytester)
     assert report["exempt"] == {
-        "test_mod.py::test_pos": "reads source",
-        "test_mod.py::test_zero": "",
+        "test_mod.py::test_pos": "the label",
+        "test_mod.py::test_pos_again": "",
     }
-    assert report["gate"]["violations"] == ["test_mod.py::test_zero"]
+    assert report["metrics"]["exempt"] == 2
+    assert report["gate"]["violations"] == [
+        "test_mod.py::test_pos_too",
+        "test_mod.py::test_pos_again",
+    ]
 
 
 def test_exempt_tests_still_get_parametrize_suggestions(project):
     pytester = project(
-        '@pytest.mark.strain_exempt(reason="vector")\n'
+        '@pytest.mark.strain_exempt(kind="value", reason="vector")\n'
         'def test_neg():\n    assert classify(-1) == "neg"\n\n'
-        '@pytest.mark.strain_exempt(reason="vector")\n'
+        '@pytest.mark.strain_exempt(kind="value", reason="vector")\n'
         'def test_zero():\n    assert classify(0) == "zero"\n'
     )
     r = pytester.runpytest("--strain")

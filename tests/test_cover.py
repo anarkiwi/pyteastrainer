@@ -7,7 +7,12 @@ from coverage import CoverageData
 from scipy import sparse
 
 from pyteastrainer import cover
-from pyteastrainer.fingerprint import fingerprint, parametrize_groups, suggest
+from pyteastrainer.fingerprint import (
+    checks,
+    fingerprint,
+    parametrize_groups,
+    suggest,
+)
 
 
 def _matrix(rows, cost=None, exempt=None):
@@ -153,6 +158,85 @@ def test_npz_round_trip(tmp_path):
     assert back.tests == m.tests and back.branch
     assert (back.a != m.a).nnz == 0
     assert back.cost.tolist() == [1, 2, 3] and back.exempt.tolist() == [0, 1, 0]
+    assert back.checks.tolist() == [1, 1, 1]
+    m.checks = np.array([0, 2, 1])
+    cover.save(tmp_path / "m.npz", m)
+    assert cover.load_npz(tmp_path / "m.npz").checks.tolist() == [0, 2, 1]
+
+
+def test_the_cover_drops_a_test_that_asserts_nothing_before_it_counts():
+    m = _matrix([{0, 1, 2}, {0}, {1}, {2}], cost=[1, 5, 5, 5])
+    assert _kept(m, cover.min_cover(m)) == ["t0"]
+    m.checks = np.array([0, 1, 1, 1])
+    assert _kept(m, cover.min_cover(m)) == ["t1", "t2", "t3"]
+    m.checks = np.array([0, 0, 1, 1])
+    assert _kept(m, cover.min_cover(m)) == ["t0"]
+
+
+@pytest.mark.parametrize(
+    "order,kept", [(("count", "time"), ["t1"]), (("time", "count"), ["t0"])]
+)
+def test_among_covers_of_one_size_the_cover_keeps_the_most_assertions(order, kept):
+    m = _matrix([{0, 1}, {0, 1}, {0}], cost=[1, 2, 1])
+    m.checks = np.array([1, 3, 9])
+    assert _kept(m, cover.min_cover(m, order)) == kept
+
+
+def test_explain_only_names_the_rivals_of_a_kept_test():
+    m = _matrix([{0, 1}, {0}, {1}, {0, 1}, {2}])
+    every = np.ones(5, bool)
+    found = cover.explain(m, every, np.array([0, 1]))
+    assert found[0] == ("same", [(3, 2)])
+    assert found[1][0] == "subset" and found[1][1][0][0] in (0, 3)
+    alone = cover.explain(m, np.array([1, 1, 1, 0, 0], bool), np.array([0]))
+    assert alone == {0: ("union", [(1, 1), (2, 1)])}
+
+
+def test_load_folds_grouped_tests_into_one_row(tmp_path):
+    m = cover.load(
+        _db(tmp_path, True),
+        tests=["t.py::a", "t.py::b"],
+        durations={"t.py::row": 3.0},
+        exempt=["t.py::row"],
+        keep_file=lambda p: not p.endswith("test_src.py"),
+        root=str(tmp_path) + "/",
+        shared={"t.py::b": ["::fx"], "t.py::gone": ["::fx"]},
+        group={"t.py::a": "t.py::row", "t.py::b": "t.py::row", "t.py::gone": "t.py::x"},
+    )
+    assert m.tests == ["t.py::row"] and m.cost.tolist() == [3.0]
+    assert m.exempt.tolist() == [True] and m.elements == 5
+    assert cover.ranges(m, np.unique(m.column)) == ["src.py:1-4,9"]
+
+
+@pytest.mark.parametrize("arcs", [True, False])
+def test_diff_lists_the_tests_two_recordings_disagree_on(tmp_path, arcs, capsys):
+    first = _db(tmp_path, arcs)
+    other = CoverageData(str(tmp_path / "d.db"))
+    src = str(tmp_path / "src.py")
+    for ctx, lines in [("t.py::a|run", [1, 2, 3, 9]), ("t.py::b|run", [9, 11])]:
+        other.set_context(ctx)
+        if arcs:
+            other.add_arcs({src: [(-1, n) for n in lines]})
+        else:
+            other.add_lines({src: lines})
+    other.write()
+    out = cover.diff(first, str(tmp_path / "d.db"))
+    assert out["tests"] == [4, 2] and out["same"] == 0
+    assert set(out["differing"]) == {"t.py::a", "t.py::b"}
+    assert len(out["differing"]["t.py::b"]) == 1
+    assert out["only_first"] == ["strain-fixture:::fx", "t.py::gone"]
+    assert out["only_second"] == []
+    report = tmp_path / "diff.json"
+    args = [first, "--diff", str(tmp_path / "d.db"), "--report", str(report)]
+    assert cover.main(args) == 1
+    assert json.loads(report.read_text()) == out
+    text = capsys.readouterr().out
+    assert (
+        "0 tests reach the same elements in both recordings; 2 differ; 2 only" in text
+    )
+    assert f"  t.py::b: 1 elements differ in {src}" in text
+    assert "  t.py::gone: in the first recording only" in text
+    assert cover.main([first, "--diff", first]) == 0
 
 
 def _db(tmp_path, arcs):
@@ -306,3 +390,25 @@ def test_exact_fingerprint_ignores_local_names_and_temporaries():
         "def k():\n    assert other(1)\n"
     ).body
     assert fingerprint(a) == fingerprint(b) != fingerprint(c)
+
+
+@pytest.mark.parametrize(
+    "body,count",
+    [
+        ("assert f(1) == 2", 1),
+        ("with pytest.raises(ValueError):\n        f(0)", 1),
+        ("np.testing.assert_allclose(f(1), 2)", 1),
+        ("mock.assert_called_once()", 1),
+        ("check_frame(f(1))", 1),
+        ("self.verifyEqual(f(1), 2)", 1),
+        ("pytest.fail('no')", 1),
+        ("assert f(1) == 2\n    assert f(2) == 3\n    check(f(3))", 3),
+        ("f(1)", 0),
+        ("x = f(1)\n    print(x)", 0),
+    ],
+)
+def test_checks_counts_what_a_test_asserts(tmp_path, body, count):
+    (tmp_path / "test_x.py").write_text(f"def test_it():\n    {body}\n")
+    assert checks(tmp_path, "test_x.py::test_it[case]") == count
+    assert checks(tmp_path, "test_x.py::test_missing") == 1
+    assert checks(tmp_path, "nowhere.py::test_it") == 1

@@ -31,6 +31,8 @@ class Matrix:
     """Tests x merged-elements incidence; ``weight`` counts original elements per column.
 
     ``efile``/``eline``/``column`` give each original element's file, line and merged column.
+    ``checks`` counts the assertions each row's test makes; the cover keeps as few tests
+    with none as it can, and among covers of equal size the one that makes the most.
     """
 
     tests: List[str]
@@ -44,6 +46,7 @@ class Matrix:
     eline: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     column: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     excluded: List[str] = field(default_factory=list)
+    checks: Optional[np.ndarray] = None
 
     @property
     def elements(self) -> int:
@@ -115,6 +118,7 @@ def load(
     junit: Optional[str] = None,
     root: Optional[str] = None,
     shared: Optional[Dict[str, Iterable[str]]] = None,
+    group: Optional[Dict[str, str]] = None,
 ) -> Matrix:
     """Read a coverage.py database recorded with one dynamic context per test.
 
@@ -122,6 +126,7 @@ def load(
     Elements are arcs when the database has arcs, else lines. ``shared`` maps a test to
     the shared fixture instances it uses; each instance's ``SHARED`` context is credited
     to every test that uses it, so its coverage does not depend on which test set it up.
+    ``group`` maps a test to the row it belongs to; a row is the union of its tests.
     """
     with closing(sqlite3.connect(f"file:{data_file}?mode=ro", uri=True)) as con:
         ctx = con.execute("SELECT id, context FROM context").fetchall()
@@ -141,14 +146,17 @@ def load(
         o and (wanted is None or n in wanted) and _nodeid_key(n) not in bad
         for n, o in zip(names, own)
     ]
+    live_tests = {n for n, k in zip(names, ok) if k}
+    rows_of = group or {}
+    names = [rows_of.get(n, n) if k else n for n, k in zip(names, ok)]
     test_names = np.unique(
         np.array([n for n, k in zip(names, ok) if k], dtype=object).astype(str)
     )
     index = {s: i for i, s in enumerate(test_names.tolist())}
     users: Dict[str, List[int]] = {}
     for t, keys in (shared or {}).items():
-        for k in keys if t in index else ():
-            users.setdefault(SHARED + k, []).append(index[t])
+        for k in keys if t in live_tests else ():
+            users.setdefault(SHARED + k, []).append(index[rows_of.get(t, t)])
     pairs = [
         (cid, i)
         for (cid, raw), n, k in zip(ctx, names, ok)
@@ -273,15 +281,17 @@ def min_cover(
     slow: Optional[np.ndarray] = None,
 ) -> Solution:
     """Keep every element covered; lexicographically minimise slow tests kept, baseline
-    tests kept, then ``order``. Exempt tests are forced in. When every other test is
-    essential the full suite is the only cover, so no solve is needed.
+    tests kept, tests kept that make no assertion, then ``order``, where ``count`` is
+    followed by the most assertions kept. Exempt tests are forced in. When every other
+    test is essential the full suite is the only cover, so no solve is needed.
     """
     n = len(m.tests)
     if (essential(m)[~m.exempt] > 0).all():
         return Solution(np.ones(n, bool), "every test essential", 0.0, True)
-    stages = [slow, baseline] + [
-        {"count": np.ones(n), "time": m.cost}[o] for o in order
-    ]
+    checks = None if m.checks is None else np.asarray(m.checks, float)
+    by = {"count": [np.ones(n), None if checks is None else -checks], "time": [m.cost]}
+    stages = [slow, baseline, None if checks is None else checks == 0]
+    stages += [c for o in order for c in by[o]]
     objectives = [np.asarray(c, float) for c in stages if c is not None and c.any()]
     x, status, gap, optimal = _lexicographic(
         objectives,
@@ -322,14 +332,16 @@ def partial_cover(m: Matrix, fraction: float, time_limit: float = 60.0) -> Solut
 
 
 def explain(
-    m: Matrix, kept: np.ndarray
+    m: Matrix, kept: np.ndarray, only: Optional[np.ndarray] = None
 ) -> Dict[int, Tuple[str, List[Tuple[int, int]]]]:
     """Why each dropped test is redundant given ``kept``: ``same``, ``subset`` or ``union``.
 
     Returns ``(kind, [(kept_test, elements), ...])``; ``same`` lists every identical kept
     test, ``subset`` the smallest superset, ``union`` a greedy cover of the test's elements.
+    ``only`` explains those tests instead, each against the kept tests other than itself.
     """
-    k_idx, d_idx = np.flatnonzero(kept), np.flatnonzero(~kept)
+    k_idx = np.flatnonzero(kept)
+    d_idx = np.flatnonzero(~kept) if only is None else np.asarray(only, np.int64)
     ak = m.a[k_idx].astype(float).tocsc()
     size = m.a.getnnz(axis=1)
     over = (m.a[d_idx].astype(float) @ ak.T).tocsr()
@@ -339,7 +351,7 @@ def explain(
         cols = m.a.indices[m.a.indptr[t] : m.a.indptr[t + 1]]
         total = int(m.weight[cols].sum())
         row = over[i]
-        sup = row.indices[row.data == size[t]]
+        sup = row.indices[(row.data == size[t]) & (k_idx[row.indices] != t)]
         if sup.size:
             sizes = size[k_idx[sup]]
             same = sup[sizes == size[t]]
@@ -352,7 +364,7 @@ def explain(
         left = m.weight[cols].copy()
         picks = []
         while left.any():
-            gain = sub @ left
+            gain = np.where(k_idx == t, 0, sub @ left)
             j = int(np.argmax(gain))
             if gain[j] == 0:
                 break
@@ -418,6 +430,7 @@ def save(path, m: Matrix) -> None:
         indices=m.a.indices,
         shape=np.array(m.a.shape),
         branch=m.branch,
+        checks=np.ones(len(m.tests), np.int64) if m.checks is None else m.checks,
     )
 
 
@@ -434,7 +447,49 @@ def load_npz(path) -> Matrix:
             z["weight"],
             z["exempt"],
             branch=bool(z["branch"]),
+            checks=z["checks"] if "checks" in z else None,
         )
+
+
+def elements_by_test(data_file: str) -> Dict[str, frozenset]:
+    """Each context's measured elements (arcs, else lines), phase suffixes merged."""
+    with closing(sqlite3.connect(f"file:{data_file}?mode=ro", uri=True)) as con:
+        branch = bool(con.execute("SELECT EXISTS(SELECT 1 FROM arc)").fetchone()[0])
+        rows = con.execute(
+            "SELECT context.context, file.path, fromno, tono FROM arc "
+            "JOIN context ON context.id = context_id JOIN file ON file.id = file_id"
+            if branch
+            else "SELECT context.context, file.path, numbits FROM line_bits "
+            "JOIN context ON context.id = context_id JOIN file ON file.id = file_id"
+        ).fetchall()
+    out: Dict[str, set] = {}
+    steps = tqdm(rows, desc="pyteastrainer diff", file=sys.stderr, disable=None)
+    for name, path, *rest in steps:
+        if not name:
+            continue
+        found = out.setdefault(context_nodeid(name), set())
+        if branch:
+            found.add((path, *rest))
+        else:
+            found.update((path, int(n)) for n in _unpack_lines([rest[0]])[1])
+    return {t: frozenset(v) for t, v in out.items()}
+
+
+def diff(data_file: str, other: str) -> dict:
+    """Tests whose elements differ between two recordings of the same suite."""
+    a, b = elements_by_test(data_file), elements_by_test(other)
+    both = sorted(set(a) & set(b))
+    return {
+        "tests": [len(a), len(b)],
+        "same": sum(a[t] == b[t] for t in both),
+        "differing": {
+            t: sorted(f"{e[0]}:{e[1]}" for e in a[t] ^ b[t])
+            for t in both
+            if a[t] != b[t]
+        },
+        "only_first": sorted(set(a) - set(b)),
+        "only_second": sorted(set(b) - set(a)),
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -455,7 +510,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--pareto", default="", help="coverage fractions to reach, e.g. 0.95,0.99"
     )
     p.add_argument("--report", help="write the JSON report here")
+    p.add_argument(
+        "--diff",
+        metavar="OTHER",
+        help="compare each test's elements with a second recording; exit 1 if any differ",
+    )
     args = p.parse_args(argv)
+
+    if args.diff:
+        out = diff(args.data_file, args.diff)
+        if args.report:
+            with open(args.report, "w", encoding="utf-8") as fh:
+                json.dump(out, fh, indent=2)
+        changed = out["differing"]
+        print(
+            f"{out['same']:,} tests reach the same elements in both recordings; "
+            f"{len(changed):,} differ; {len(out['only_first']):,} only in the first, "
+            f"{len(out['only_second']):,} only in the second"
+        )
+        for t, where in changed.items():
+            files = sorted({w.rsplit(":", 1)[0] for w in where})
+            print(f"  {t}: {len(where):,} elements differ in {', '.join(files)}")
+        for which in ("first", "second"):
+            for t in out["only_" + which]:
+                print(f"  {t}: in the {which} recording only")
+        return int(bool(changed or out["only_first"] or out["only_second"]))
 
     m = load(args.data_file, junit=args.junit)
     sol = min_cover(m, args.order.split(","), args.time_limit)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyteastrainer"
-version = "0.3.1"
+version = "0.4.0"
 description = "pytest gate that fails when tests add no coverage, using an exact minimal-suite solver."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -33,6 +33,7 @@ include = ["pyteastrainer*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:pyteastrainer"
+markers = ["strain_exempt: mark built by the tests of the mark itself"]
 
 [tool.pysayme]
 roots = ["pyteastrainer", "tests"]
@@ -55,7 +56,7 @@ show_missing = true
 max-line-length = 100
 
 [tool.pylint.design]
-max-args = 8
+max-args = 9
 max-positional-arguments = 8
 
 [tool.pylint."messages control"]

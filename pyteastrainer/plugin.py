@@ -7,7 +7,6 @@ the exact minimal covering suite with ``cover`` and gates on every test outside 
 from __future__ import annotations
 
 import functools
-import glob
 import json
 import os
 import tempfile
@@ -19,8 +18,22 @@ import coverage
 import numpy as np
 import pytest
 
-from . import __version__, cover
-from .fingerprint import clear_cache, fingerprint_for, parametrize_groups
+from . import __version__, cover, options
+from .exempt import CHECKED_KINDS, KINDS, NO_REASON, exemption
+from .fingerprint import checks, clear_cache, fingerprint_for, parametrize_groups
+from .isolate import import_all, reseed
+from .options import (
+    BASELINE_KEYS,
+    _axes,
+    _opt,
+    _resolve,
+    _split,
+    check_spaced_paths,
+    check_splits,
+    merge_paths,
+)
+
+pytest_addoption = options.pytest_addoption
 
 TEST_FILE_OMIT = [
     "*/tests/*",
@@ -39,136 +52,48 @@ NO_COVERAGE = (
     "or delete it"
 )
 EXEMPT_HINT = (
-    "Before deleting a test, move any input or assertion it checks that the test "
-    "named instead does not into that test, as another row of a table it checks. "
-    "Another input through the same branches is never a reason for strain_exempt, "
-    "which is only for tests whose subject coverage cannot measure "
-    "(docs/adopting.md)."
-)
-NO_REASON = (
-    "is marked strain_exempt without a reason: give reason=... or remove the mark"
+    "Coverage cannot see what a test asserts: fold each input or assertion the named "
+    "test lacks into it, as another row of a table it checks, before deleting "
+    "anything. Cases that differ only in what coverage cannot tell apart are one row "
+    "with strain_cases = function or strain_axes. strain_exempt(kind=..., reason=...) "
+    "is for what is left (docs/adopting.md)."
 )
 
-BASELINE_KEYS = ("accepted", "slow")
-VALUED = {
-    "order": (
-        str,
-        "count,time",
-        "ORDER",
-        "Objectives in order: count,time or time,count.",
-    ),
-    "time_limit": (float, 60.0, "SECONDS", "HiGHS time limit per solver stage."),
-    "baseline": (str, None, "FILE", "JSON ratchet of accepted redundant tests."),
-    "report": (str, None, "FILE", "Write the full JSON report here."),
-    "show": (int, 20, "N", "Action lines to print."),
-    "show_slow": (int, 3, "N", "Slowest minimal-suite tests to print (advisory)."),
-    "max_time": (
-        float,
-        None,
-        "SECONDS",
-        "Fail on tests slower than this; the cover avoids them where it can.",
-    ),
-    "parametrize": (
-        str,
-        "fail",
-        "MODE",
-        "Same-shape test functions: fail, warn or off.",
-    ),
-    "select_coverage": (
-        float,
-        1.0,
-        "F",
-        "With --strain-select, least-runtime subset reaching this coverage fraction.",
-    ),
-    "record": (
-        str,
-        None,
-        "FILE",
-        "Write this run's outcomes for a later --strain-merge (one CI shard).",
-    ),
-    "data": (
-        str,
-        ".coverage",
-        "FILE",
-        "With --strain-merge, the combined coverage database to gate on.",
-    ),
-}
-FLAGS = {
-    "": "Record per-test coverage and fail when tests add no coverage.",
-    "-lines": "Measure lines instead of branch arcs (own tracer only).",
-    "-update-baseline": "Write the current drop list to the baseline; never fails.",
-    "-warn-only": "Report but never change the exit status.",
-    "-select": "Deselect tests outside the optimal suite of the last --strain recording.",
-}
-PATH_OPTIONS = {"--strain-merge", "--strain-source"} | {
-    "--strain-" + name.replace("_", "-")
-    for name, (_, _, metavar, _) in VALUED.items()
-    if metavar == "FILE"
-}
 
-
-def check_spaced_paths(config: pytest.Config) -> None:
-    """pytest finds the rootdir and config file from the path-like words on the command
-    line before plugins parse their options, so ``--strain-data /elsewhere/.coverage``
-    roots the run at a common ancestor and loses the project's configuration."""
-    args = [str(a) for a in config.invocation_params.args]
-    here = config.invocation_params.dir.resolve()
-    for opt, value in zip(args, args[1:]):
-        path = (here / value).resolve()
-        if opt in PATH_OPTIONS and path.exists() and not path.is_relative_to(here):
-            raise pytest.UsageError(
-                f"pyteastrainer: write {opt}={value}. pytest reads '{opt} {value}' "
-                f"as a test path when it picks the rootdir and config file, so this "
-                f"run is rooted at {config.rootpath}"
-            )
-
-
-def pytest_addoption(parser: pytest.Parser) -> None:
-    g = parser.getgroup("pyteastrainer", "minimal-suite gate")
-    for name, text in FLAGS.items():
-        g.addoption(f"--strain{name}", action="store_true", default=False, help=text)
-    g.addoption(
-        "--strain-source",
-        action="append",
-        default=None,
-        metavar="PATH",
-        help="Production source to measure (repeatable). Default: rootdir minus tests.",
-    )
-    for name, (kind, default, metavar, text) in VALUED.items():
-        g.addoption(
-            "--strain-" + name.replace("_", "-"),
-            type=kind,
-            default=None,
-            metavar=metavar,
-            help=text if default is None else f"{text} Default: {default}.",
+def row_keys(items, cases: str, axes) -> Dict[str, str]:
+    """The row of every test that is not its own row. ``function`` folds a function's
+    cases into one. Otherwise the cases of a function that differ only in the axes
+    are one row, named by the ids they share."""
+    if cases == "function":
+        return {i.nodeid: i.nodeid.split("[", 1)[0] for i in items if "[" in i.nodeid}
+    groups: Dict[tuple, List[tuple]] = defaultdict(list)
+    for item in items:
+        spec = getattr(item, "callspec", None)
+        ids = getattr(spec, "_idlist", None)
+        if ids is None or not set(axes) & set(spec.params):
+            continue
+        rest = tuple(
+            (n, id(v)) for n, v in sorted(spec.params.items()) if n not in axes
         )
-        parser.addini("strain_" + name, default="", help=text)
-    g.addoption(
-        "--strain-merge",
-        action="append",
-        default=None,
-        metavar="GLOB",
-        help="Gate on these --strain-record files and --strain-data instead of this run.",
-    )
-    parser.addini("strain_source", type="linelist", help="Production source paths.")
-    parser.addini("strain_lines", type="bool", default=False, help=FLAGS["-lines"])
+        base = item.nodeid.split("[", 1)[0]
+        groups[(base, len(ids), rest)].append((item.nodeid, ids))
+    out = {}
+    for (base, n, _), members in groups.items():
+        shared = [
+            members[0][1][k]
+            for k in range(n)
+            if len({ids[k] for _, ids in members}) == 1
+        ]
+        if len(members) > 1:
+            key = base + ("[" + "-".join(shared) + "]" if shared else "")
+            out.update({nodeid: key for nodeid, _ in members})
+    return out
 
 
-def _opt(config: pytest.Config, name: str):
-    kind, default, _, _ = VALUED[name]
-    cli = config.getoption("--strain-" + name.replace("_", "-"))
-    if cli is not None:
-        return cli
-    raw = config.getini("strain_" + name)
-    return kind(raw) if raw not in ("", None) else default
-
-
-def _resolve(config: pytest.Config, p: str) -> Path:
-    path = Path(p)
-    return path if path.is_absolute() else config.rootpath / path
-
-
-def _looks_like_test_file(path: str) -> bool:
+def looks_like_test_file(path: str, own: bool = True) -> bool:
+    """Whether ``path`` is test code or an installed package; ``own`` also counts this
+    plugin, which the plugin's tracer would otherwise measure when it is under the rootdir.
+    """
     p = path.replace("\\", "/")
     name = p.rsplit("/", 1)[-1]
     return (
@@ -178,7 +103,7 @@ def _looks_like_test_file(path: str) -> bool:
         or name.endswith("_test.py")
         or name == "conftest.py"
         or "/site-packages/" in p
-        or p.startswith(_SELF_DIR)
+        or (own and p.startswith(_SELF_DIR))
     )
 
 
@@ -194,34 +119,6 @@ def _n(count: int, unit: str) -> str:
     return f"{count:,} {_one(unit) if count == 1 else unit}"
 
 
-def _split(config: pytest.Config) -> Optional[Dict[str, int]]:
-    """pytest-split's ``--splits``/``--group`` when this run is one group of a split."""
-    splits = getattr(config.option, "splits", None)
-    group = getattr(config.option, "group", None)
-    return None if not splits else {"splits": int(splits), "group": int(group or 0)}
-
-
-def check_splits(records: Dict[Path, dict]) -> None:
-    """Records of a pytest-split run must hold every group of one split exactly once."""
-    split = {p: d.get("split") for p, d in records.items()}
-    if not any(split.values()):
-        return
-    if not all(split.values()) or len({s["splits"] for s in split.values()}) > 1:
-        raise pytest.UsageError(
-            "--strain-merge: records mix pytest-split runs with different --splits "
-            "or unsplit runs: " + ", ".join(f"{p.name}: {s}" for p, s in split.items())
-        )
-    n = next(iter(split.values()))["splits"]
-    groups = Counter(s["group"] for s in split.values())
-    missing = sorted(set(range(1, n + 1)) - set(groups))
-    twice = sorted(g for g, c in groups.items() if c > 1)
-    if missing or twice:
-        raise pytest.UsageError(
-            f"--strain-merge: pytest-split --splits {n} needs one record per group; "
-            f"missing groups {missing}, repeated groups {twice}"
-        )
-
-
 def _matrix_path(config: pytest.Config) -> Optional[Path]:
     cache = getattr(config, "cache", None)
     return None if cache is None else cache.mkdir("pyteastrainer") / "matrix.npz"
@@ -235,8 +132,8 @@ def _pytest_cov_of(config: pytest.Config) -> Optional[coverage.Coverage]:
 class Recorder:
     """Runs where the tests run. Each shared (non-function) fixture instance records
     into its own ``cover.SHARED`` context, and every report names the instances its
-    test uses and its exemption reason, so the controller can credit a shared fixture's
-    coverage to every test that uses it rather than to whichever test set it up.
+    test uses, its row and its exemption, so the controller can credit a shared
+    fixture's coverage to every test that uses it rather than to whichever test set it up.
     """
 
     def __init__(self, config: pytest.Config) -> None:
@@ -244,6 +141,17 @@ class Recorder:
         self.own: Optional[coverage.Coverage] = None
         self.current = ""
         self.active: Dict[int, str] = {}
+        self.rows: Dict[str, str] = {}
+        self.caches: List[object] = []
+        self.seed: Optional[int] = _opt(config, "seed")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(self, items) -> None:
+        self.rows = row_keys(items, _opt(self.config, "cases"), _axes(self.config))
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection(self) -> None:
+        self.caches = import_all(self.config.getini("strain_isolate"))
 
     def _cov(self) -> Optional[coverage.Coverage]:
         if self.own is not None:
@@ -264,6 +172,10 @@ class Recorder:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_setup(self, item: pytest.Item) -> None:
+        for cache in self.caches:
+            cache.cache_clear()
+        if self.seed is not None:
+            reseed(self.seed, item.nodeid)
         self._enter(item, "setup")
 
     @pytest.hookimpl(tryfirst=True)
@@ -320,10 +232,11 @@ class Recorder:
         }
         if keys:
             report.strain_fixtures = sorted(keys)
+        if item.nodeid in self.rows:
+            report.strain_row = self.rows[item.nodeid]
         mark = item.get_closest_marker("strain_exempt")
         if mark is not None:
-            reason = mark.kwargs.get("reason", mark.args[0] if mark.args else "")
-            report.strain_exempt = str(reason or "")
+            report.strain_exempt = exemption(mark)
         return report
 
 
@@ -338,7 +251,8 @@ class Gate:
         self.durations: Dict[str, float] = defaultdict(float)
         self.passed: set = set()
         self.bad: set = set()
-        self.exempt: Dict[str, str] = {}
+        self.exempt: Dict[str, dict] = {}
+        self.rows: Dict[str, str] = {}
         self.fixtures: Dict[str, set] = defaultdict(set)
         self.recorder: Optional[Recorder] = None
         self.report: Optional[dict] = None
@@ -406,9 +320,12 @@ class Gate:
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         nid = report.nodeid
         self.durations[nid] += report.duration
-        reason = getattr(report, "strain_exempt", None)
-        if reason is not None:
-            self.exempt[nid] = reason
+        info = getattr(report, "strain_exempt", None)
+        if info is not None:
+            self.exempt[nid] = dict(info)
+        row = getattr(report, "strain_row", None)
+        if row is not None:
+            self.rows[nid] = row
         self.fixtures[nid].update(getattr(report, "strain_fixtures", ()))
         if report.failed or report.skipped or hasattr(report, "wasxfail"):
             self.bad.add(nid)
@@ -430,15 +347,24 @@ class Gate:
         if not name:
             return None
         path = _resolve(self.config, name)
+        update = self.config.getoption("--strain-update-baseline")
         if not path.exists():
-            if not self.config.getoption("--strain-update-baseline"):
+            if not update:
                 self.notes.append(
                     f"baseline {path} does not exist; "
                     "create it with --strain-update-baseline"
                 )
             return None
         doc = json.loads(path.read_text(encoding="utf-8"))
-        return {k: set(doc.get(k, [])) for k in BASELINE_KEYS}
+        wrote = str(doc.get("version", ""))
+        if not update and wrote.split(".")[:2] != __version__.split(".")[:2]:
+            self.notes.append(
+                f"baseline {path} was written by pyteastrainer {wrote or 'unknown'}, "
+                f"this is {__version__}: regenerate it with --strain-update-baseline"
+            )
+        return {k: set(doc.get(k, [])) for k in BASELINE_KEYS} | {
+            "exempt": set(doc["exempt"]) if "exempt" in doc else None
+        }
 
     def _write_record(self) -> None:
         path = _resolve(self.config, _opt(self.config, "record"))
@@ -450,6 +376,9 @@ class Gate:
             "exempt": dict(sorted(self.exempt.items())),
             "durations": dict(sorted(self.durations.items())),
             "fixtures": {t: sorted(k) for t, k in sorted(self.fixtures.items()) if k},
+            "rows": dict(sorted(self.rows.items())),
+            "cases": _opt(self.config, "cases"),
+            "axes": _axes(self.config),
             "split": _split(self.config),
         }
         path.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
@@ -458,12 +387,18 @@ class Gate:
     def _merge_records(self) -> None:
         paths = merge_paths(self.config)
         records = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
-        self.passed, self.bad, self.exempt = set(), set(), {}
+        self.passed, self.bad, self.exempt, self.rows = set(), set(), {}, {}
         self.durations, self.fixtures = defaultdict(float), defaultdict(set)
         for doc in records:
             self.passed.update(doc["passed"])
             self.bad.update(doc["bad"])
-            self.exempt.update(doc["exempt"])
+            self.rows.update(doc.get("rows", {}))
+            for t, info in doc["exempt"].items():
+                self.exempt[t] = (
+                    {"reason": info, "kind": "", "path": []}
+                    if isinstance(info, str)
+                    else info
+                )
             for t, d in doc["durations"].items():
                 self.durations[t] = max(self.durations[t], d)
             for t, keys in doc["fixtures"].items():
@@ -479,23 +414,93 @@ class Gate:
         if self._gating():
             self._gate(session, data)
 
+    def _finding(self, nodeid: str, kind: str, text: str) -> dict:
+        return {
+            "nodeid": nodeid,
+            "kind": kind,
+            "action": f"{nodeid} {text}",
+            "because_of": [],
+            "because_of_exempt": [],
+            "elements": 0,
+        }
+
+    def _exempt_findings(self, m: cover.Matrix, exempt: Dict[str, dict]) -> List[dict]:
+        root = self.config.rootpath
+        measured = {
+            (root / f).resolve()
+            for f in m.files
+            if f and not looks_like_test_file(str(root / f), self.cov is not None)
+        }
+        unique = cover.essential(m)
+        index = {t: i for i, t in enumerate(m.tests)}
+        out = []
+        for t, info in sorted(exempt.items()):
+            kind = info["kind"]
+            paths = {p: (root / p).resolve() for p in info["path"]}
+            missing = [p for p, q in paths.items() if not q.exists()]
+            inside = [p for p, q in paths.items() if q in measured]
+            if not info["reason"].strip():
+                out.append(self._finding(t, "exempt_reason", NO_REASON))
+            if kind not in KINDS:
+                what = f"unknown kind {kind!r}" if kind else "no kind"
+                text = f"is marked strain_exempt with {what}: give kind= one of "
+                out.append(self._finding(t, "exempt_kind", text + ", ".join(KINDS)))
+            elif kind == "outside" and (not paths or missing or inside):
+                text = (
+                    "without path=: name the unmeasured code it tests"
+                    if not paths
+                    else (
+                        f"for {', '.join(missing)}, which does not exist"
+                        if missing
+                        else f"for {', '.join(inside)}, which coverage measures: "
+                        "remove the mark"
+                    )
+                )
+                text = "is strain_exempt(kind='outside') " + text
+                out.append(self._finding(t, "exempt_kind", text))
+            if kind in CHECKED_KINDS and not checks(root, t):
+                text = f"is strain_exempt(kind={kind!r}) but makes no assertion: "
+                text += "assert what it holds or remove the mark"
+                out.append(self._finding(t, "exempt_no_assert", text))
+            if t in index and unique[index[t]] > 0:
+                text = (
+                    f"is strain_exempt but reaches {_n(int(unique[index[t]]), m.unit)} "
+                )
+                text += "no other test does: remove the mark"
+                out.append(self._finding(t, "exempt_unneeded", text))
+        return out
+
     def _gate(self, session: pytest.Session, path: Optional[Path]) -> None:
         cfg = self.config
-        passed = self.passed - self.bad
+        members = self.passed - self.bad
+        passed = {self.rows.get(t, t) for t in members}
         if path is None or not path.exists():
             self.notes.append("no coverage data was recorded")
             return
+        if not passed:
+            self.notes.append("no test passed, so nothing was gated")
+            return
+        durations: Dict[str, float] = defaultdict(float)
+        exempt: Dict[str, dict] = {}
+        for t in sorted(members):
+            durations[self.rows.get(t, t)] += self.durations[t]
+            if t in self.exempt:
+                exempt.setdefault(self.rows.get(t, t), self.exempt[t])
         m = cover.load(
             str(path),
-            tests=passed,
-            durations=self.durations,
-            exempt=self.exempt,
-            keep_file=lambda p: not _looks_like_test_file(p),
+            tests=members,
+            durations=durations,
+            exempt=exempt,
+            keep_file=lambda p: not looks_like_test_file(p, self.cov is not None),
             root=str(cfg.rootpath) + os.sep,
             shared=self.fixtures,
+            group=self.rows,
         )
+        m.checks = np.array([checks(cfg.rootpath, t) for t in m.tests], np.int64)
         baseline = self._baseline()
         base = baseline or {k: set() for k in BASELINE_KEYS}
+        known = base.get("exempt")
+        new_exempt = [] if known is None else sorted(set(exempt) - known)
         limit = _opt(cfg, "max_time")
         slow = m.cost > (np.inf if limit is None else limit)
         sol = cover.min_cover(
@@ -510,30 +515,11 @@ class Gate:
             slow,
         )
         kept = sol.selected
-        no_cov = sorted(passed - set(m.tests) - set(self.exempt))
+        no_cov = sorted(passed - set(m.tests) - set(exempt))
         actions = (
             self._actions(m, kept, slow, limit, passed)
-            + [
-                {
-                    "nodeid": t,
-                    "kind": "no_coverage",
-                    "action": f"{t} {NO_COVERAGE}",
-                    "because_of": [],
-                    "elements": 0,
-                }
-                for t in no_cov
-            ]
-            + [
-                {
-                    "nodeid": t,
-                    "kind": "exempt_reason",
-                    "action": f"{t} {NO_REASON}",
-                    "because_of": [],
-                    "elements": 0,
-                }
-                for t in sorted(passed)
-                if t in self.exempt and not self.exempt[t].strip()
-            ]
+            + [self._finding(t, "no_coverage", NO_COVERAGE) for t in no_cov]
+            + self._exempt_findings(m, exempt)
         )
         mode = _opt(cfg, "parametrize")
         merges = (
@@ -548,14 +534,18 @@ class Gate:
         )
         lists = {
             k: sorted(
-                a["nodeid"] for a in actions if (a["kind"] == "slow") == (k == "slow")
+                {a["nodeid"] for a in actions if (a["kind"] == "slow") == (k == "slow")}
             )
             for k in BASELINE_KEYS
         }
-        fixed = sum(len(base[k] - set(lists[k])) for k in BASELINE_KEYS)
+        lists["exempt"] = sorted(exempt)
+        fixed = sorted(
+            set().union(*(base[k] - set(lists[k]) for k in BASELINE_KEYS))
+            | ((known or set()) - set(exempt))
+        )
         if fixed:
             self.notes.append(
-                f"{fixed} baseline entries are fixed; lock in with --strain-update-baseline"
+                f"{len(fixed)} baseline entries are fixed; lock in with --strain-update-baseline"
             )
         update = cfg.getoption("--strain-update-baseline")
         if update:
@@ -566,19 +556,56 @@ class Gate:
             )
             self.notes.append(f"baseline written to {bp}")
             base = {k: set(v) for k, v in lists.items()}
+            new_exempt = []
         for a in actions:
             a["baseline"] = (
                 a["nodeid"] in base["slow" if a["kind"] == "slow" else "accepted"]
             )
         violations = [a["nodeid"] for a in actions if not a["baseline"]]
+        extra: List[str] = []
+        cap = _opt(cfg, "max_exempt")
+        if cap is not None and len(exempt) > cap:
+            extra.append(
+                f"exempt: {len(exempt):,} tests are strain_exempt, over "
+                f"strain_max_exempt = {cap:,}"
+            )
+        extra += [
+            f"exempt: {t} is newly strain_exempt: remove the mark, or accept it with "
+            "--strain-update-baseline"
+            for t in new_exempt
+        ]
+        if cfg.getoption("--strain-strict-baseline") or cfg.getini(
+            "strain_strict_baseline"
+        ):
+            extra += [
+                f"baseline: {t} is fixed or no longer exists; rerun with "
+                "--strain-update-baseline"
+                for t in fixed
+            ]
+        if not update:
+            violations += extra
         if mode == "fail" and not update:
             violations += ["parametrize: " + ", ".join(g["members"]) for g in merges]
         self.red = bool(violations)
         speed = self._speed(m, kept & ~slow)
+        pushes: Dict[str, List[str]] = defaultdict(list)
+        for a in actions:
+            for t in a["because_of_exempt"]:
+                pushes[t].append(a["nodeid"])
+        rivals = cover.explain(
+            m,
+            np.ones(len(m.tests), bool),
+            np.flatnonzero(m.exempt & (cover.essential(m) == 0)),
+        )
+        folded: Dict[str, List[str]] = defaultdict(list)
+        for t in sorted(members):
+            if t in self.rows:
+                folded[self.rows[t]].append(t)
         self.report = {
             "version": __version__,
             "mode": "branch" if m.branch else "line",
             "source": self.source,
+            "data": str(path),
             "metrics": {
                 "tests": len(m.tests),
                 "elements": m.elements,
@@ -589,16 +616,41 @@ class Gate:
                 "status": sol.status,
                 "gap": sol.gap,
                 "optimal": sol.optimal,
+                "exempt": len(exempt),
+                "exempt_share": len(exempt) / len(passed),
+                "exempt_by_kind": dict(
+                    sorted(
+                        Counter(i["kind"] or "none" for i in exempt.values()).items()
+                    )
+                ),
             },
             "gate": {"passed": not self.red, "violations": violations},
             "actions": actions,
             "parametrize": merges,
             "no_coverage": no_cov,
-            "exempt": {t: self.exempt[t] for t in sorted(passed) if t in self.exempt},
+            "exempt": {t: i["reason"] for t, i in sorted(exempt.items())},
+            "exempt_kind": {t: i["kind"] for t, i in sorted(exempt.items())},
+            "exempt_new": new_exempt,
+            "exempt_pushes": dict(sorted(pushes.items())),
+            "exempt_covered_by": {
+                m.tests[t]: [
+                    m.tests[k] for k, _ in (why[:1] if kind == "same" else why)
+                ]
+                for t, (kind, why) in sorted(rivals.items())
+            },
+            "rows": dict(folded),
             "slow": speed,
             "kept": [t for t, k in zip(m.tests, kept) if k],
         }
-        self._render(m, passed, sol, actions, speed, merges if mode != "off" else [])
+        self._render(
+            m,
+            passed,
+            sol,
+            actions,
+            speed,
+            merges if mode != "off" else [],
+            [] if update else extra,
+        )
         rp = _opt(cfg, "report")
         if rp:
             out = _resolve(cfg, rp)
@@ -617,6 +669,16 @@ class Gate:
 
     def _actions(self, m, kept, slow, limit, passed) -> List[dict]:
         unit, one, root = m.unit, _one(m.unit), self.config.rootpath
+        held = {t for t, e in zip(m.tests, m.exempt) if e}
+        bare = {t for t, c in zip(m.tests, m.checks) if c == 0}
+
+        def caveats(names):
+            kept_by_mark = [y for y in names if y in held]
+            text = "".join(f" ({y} is kept by strain_exempt)" for y in kept_by_mark)
+            if names and all(y in bare for y in names):
+                text += " (" + ", ".join(names) + " asserts nothing of its own)"
+            return text, kept_by_mark
+
         rows = []
         for t, (kind, why) in cover.explain(m, kept).items():
             nid, names = m.tests[t], [m.tests[k] for k, _ in why]
@@ -625,23 +687,29 @@ class Gate:
             dup = next(
                 (y for y in names if own and own == fingerprint_for(root, y)), None
             )
+            fix = "fold what it asserts into those tests, then delete it"
             if kind == "same" and dup:
                 kind, names, tail = "duplicate", [dup], f" (duplicate of {dup})"
+                fix = "delete it"
             elif kind == "same":
                 names, tail = names[:1], f": same {unit} as {names[0]}"
+                fix = f"fold what it asserts into {names[0]}, then delete it"
             elif kind == "subset":
                 tail = f": every {one} it reaches is reached by {names[0]}"
+                fix = f"fold what it asserts into {names[0]}, then delete it"
             else:
                 tail = f": its {_n(n, unit)} are all reached by " + ", ".join(
                     f"{y} ({k:,})" for y, (_, k) in zip(names, why)
                 )
             reason = " (exceeds max time)" if slow[t] else ""
+            note, marked = caveats(names)
             rows.append(
                 {
                     "nodeid": nid,
                     "kind": kind,
-                    "action": f"delete {nid}{reason}{tail}",
+                    "action": f"redundant by coverage: {nid}{reason}{tail}; {fix}{note}",
                     "because_of": names,
+                    "because_of_exempt": marked,
                     "elements": n,
                 }
             )
@@ -651,17 +719,22 @@ class Gate:
                 groups[r["nodeid"].split("[", 1)[0]].append(r)
         cases_of = Counter(p.split("[", 1)[0] for p in passed if "[" in p)
         for fn, rs in groups.items():
-            names = ", ".join(dict.fromkeys(y for r in rs for y in r["because_of"]))
+            every = list(dict.fromkeys(y for r in rs for y in r["because_of"]))
+            names = ", ".join(every)
             they = "they reach" if len(rs) > 1 else "it reaches"
+            into = every[0] if len(every) == 1 else "those tests"
             if len(rs) == cases_of[fn]:
-                head = f"delete {fn} (all {len(rs)} cases)"
+                head = f"redundant by coverage: {fn} (all {len(rs)} cases)"
+                fix = f"; fold what it asserts into {into}, then delete it"
             else:
                 cases = ", ".join("[" + r["nodeid"].split("[", 1)[1] for r in rs)
                 head = f"drop case{'s' if len(rs) > 1 else ''} {cases} from the parametrize of {fn}"
+                fix = ""
             for r in rs:
                 r["kind"], r["action"] = (
                     "case",
-                    f"{head}: every {one} {they} is reached by {names}",
+                    f"{head}: every {one} {they} is reached by {names}{fix}"
+                    + caveats(every)[0],
                 )
         fast = np.asarray(m.a[~slow].sum(axis=0)).ravel() > 0
         for t in np.flatnonzero(kept & slow):
@@ -680,6 +753,7 @@ class Gate:
                     "kind": "slow",
                     "action": f"too slow: {nid} takes {_s(m.cost[t])} > max {cap}; {fix}",
                     "because_of": [],
+                    "because_of_exempt": [],
                     "elements": int(m.weight[cols[~fast[cols]]].sum()),
                 }
             )
@@ -707,15 +781,15 @@ class Gate:
             )
         return out
 
-    def _render(self, m, passed, sol, actions, speed, merges) -> None:
+    def _render(self, m, passed, sol, actions, speed, merges, extra) -> None:
         unit, kept, out = m.unit, sol.selected, self.lines
         km, ks, fs = int(kept.sum()), _s(m.cost[kept].sum()), _s(m.cost.sum())
-        ne = len(passed & set(self.exempt))
+        ne = self.report["metrics"]["exempt"]
         out.append(
             (
                 f"{len(passed):,} passed tests cover {_n(m.elements, unit)}; {km:,} of them "
                 f"({ks} of {fs}) cover all of it"
-                + (f" ({ne:,} exempt)" if ne else "")
+                + (f" ({ne:,} exempt, {ne / len(passed):.0%})" if ne else "")
                 + "."
                 + (" To make teastrainer green:" if self.red else ""),
                 {},
@@ -730,7 +804,7 @@ class Gate:
                 )
             )
         todo = [a for a in actions if not a["baseline"]]
-        lines = list(dict.fromkeys(a["action"] for a in todo))
+        lines = list(dict.fromkeys(a["action"] for a in todo)) + extra
         show = _opt(self.config, "show")
         out.extend((f"  {text}", {"red": True}) for text in lines[:show])
         if len(lines) > show:
@@ -744,8 +818,21 @@ class Gate:
                 (f"  parametrize: merge {names} into one test:", {"red": self.red})
             )
             out.extend((f"      {line}", {}) for line in g["code"].splitlines())
+        pushed = self.report["exempt_pushes"]
+        if pushed:
+            gone = len({t for names in pushed.values() for t in names})
+            most = sorted(pushed, key=lambda t: (-len(pushed[t]), t))[:3]
+            out.append(
+                (
+                    f"{_n(len(pushed), 'strain_exempt tests')} "
+                    f"make{'s' if len(pushed) == 1 else ''} {_n(gone, 'tests')} "
+                    "redundant by coverage (exempt_pushes in the report), most: "
+                    + ", ".join(f"{t} ({len(pushed[t])})" for t in most),
+                    {},
+                )
+            )
         accepted = len(actions) - len(todo)
-        if any(a["kind"] not in ("slow", "exempt_reason") for a in todo):
+        if any(not a["kind"].startswith(("slow", "exempt")) for a in todo):
             also = f" and the {accepted} baseline-accepted tests" if accepted else ""
             out.append(
                 (
@@ -759,7 +846,7 @@ class Gate:
                 (f"{accepted} flagged tests remain, all accepted in the baseline", {})
             )
         elif not self.red:
-            free = len(m.tests) - ne
+            free = len(m.tests) - int(m.exempt.sum())
             out.append(
                 (
                     f"every one of the {free:,} tests covers something no other test does"
@@ -847,8 +934,10 @@ class Selector:
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "strain_exempt(reason): always keep this test in the minimal suite; it still "
-        "counts toward coverage and can make other tests redundant.",
+        "strain_exempt(kind, reason, path=None): keep this test in the minimal suite "
+        "although other tests reach its branches. kind is one of: "
+        + "; ".join(f"{k} ({v})" for k, v in KINDS.items())
+        + ". It still counts toward coverage, so it can make other tests redundant.",
     )
     strain, select = config.getoption("--strain"), config.getoption("--strain-select")
     if not hasattr(config, "workerinput"):
@@ -885,6 +974,8 @@ def pytest_configure(config: pytest.Config) -> None:
         return
     if _opt(config, "order") not in {",".join(o) for o in cover.ORDERS}:
         raise pytest.UsageError("--strain-order must be count,time or time,count")
+    if _opt(config, "cases") not in ("case", "function"):
+        raise pytest.UsageError("--strain-cases must be case or function")
     if _opt(config, "parametrize") not in ("fail", "warn", "off"):
         raise pytest.UsageError("--strain-parametrize must be fail, warn or off")
     if not 0 < _opt(config, "select_coverage") <= 1:
@@ -905,13 +996,3 @@ def pytest_configure(config: pytest.Config) -> None:
     gate = Gate(config)
     gate.recorder = config.pluginmanager.get_plugin("pyteastrainer_recorder")
     config.pluginmanager.register(gate, "pyteastrainer_gate")
-
-
-def merge_paths(config: pytest.Config) -> List[Path]:
-    """Record files named by ``--strain-merge`` globs, resolved against the rootdir."""
-    found = {
-        Path(p)
-        for pattern in config.getoption("--strain-merge") or ()
-        for p in glob.glob(str(_resolve(config, pattern)))
-    }
-    return sorted(found)
