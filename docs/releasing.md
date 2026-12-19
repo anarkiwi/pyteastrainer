@@ -12,6 +12,18 @@ from `.github/workflows/release.yml`; no API token is stored in the repository.
 2. In the GitHub repository settings, create the environment `pypi`
    (optionally with required reviewers).
 
+## The gate on its own suite
+
+CI runs the plugin's tests under the gate on Python 3.12, against
+`.strain-baseline.json`. After adding or removing tests, regenerate the
+baseline with the same Python and commit it:
+
+```
+pytest -n auto -o addopts= --cov --cov-branch --cov-context=test --cov-report= \
+  --cov-fail-under=0 --strain --strain-cases=function --strain-parametrize=warn \
+  --strain-baseline=.strain-baseline.json --strain-update-baseline
+```
+
 ## Each release
 
 1. Bump `version` in `pyproject.toml` and merge to `main`.

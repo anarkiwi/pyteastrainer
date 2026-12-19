@@ -8,7 +8,7 @@ from scipy import sparse
 
 from pyteastrainer import cover
 from pyteastrainer.fingerprint import (
-    asserts,
+    checks,
     fingerprint,
     parametrize_groups,
     suggest,
@@ -158,19 +158,38 @@ def test_npz_round_trip(tmp_path):
     assert back.tests == m.tests and back.branch
     assert (back.a != m.a).nnz == 0
     assert back.cost.tolist() == [1, 2, 3] and back.exempt.tolist() == [0, 1, 0]
-    assert back.unchecked.tolist() == [False, False, False]
-    m.unchecked = np.array([True, False, False])
+    assert back.checks.tolist() == [1, 1, 1]
+    m.checks = np.array([0, 2, 1])
     cover.save(tmp_path / "m.npz", m)
-    assert cover.load_npz(tmp_path / "m.npz").unchecked.tolist() == [1, 0, 0]
+    assert cover.load_npz(tmp_path / "m.npz").checks.tolist() == [0, 2, 1]
 
 
 def test_the_cover_drops_a_test_that_asserts_nothing_before_it_counts():
     m = _matrix([{0, 1, 2}, {0}, {1}, {2}], cost=[1, 5, 5, 5])
     assert _kept(m, cover.min_cover(m)) == ["t0"]
-    m.unchecked = np.array([True, False, False, False])
+    m.checks = np.array([0, 1, 1, 1])
     assert _kept(m, cover.min_cover(m)) == ["t1", "t2", "t3"]
-    m.unchecked = np.array([True, True, False, False])
+    m.checks = np.array([0, 0, 1, 1])
     assert _kept(m, cover.min_cover(m)) == ["t0"]
+
+
+@pytest.mark.parametrize(
+    "order,kept", [(("count", "time"), ["t1"]), (("time", "count"), ["t0"])]
+)
+def test_among_covers_of_one_size_the_cover_keeps_the_most_assertions(order, kept):
+    m = _matrix([{0, 1}, {0, 1}, {0}], cost=[1, 2, 1])
+    m.checks = np.array([1, 3, 9])
+    assert _kept(m, cover.min_cover(m, order)) == kept
+
+
+def test_explain_only_names_the_rivals_of_a_kept_test():
+    m = _matrix([{0, 1}, {0}, {1}, {0, 1}, {2}])
+    every = np.ones(5, bool)
+    found = cover.explain(m, every, np.array([0, 1]))
+    assert found[0] == ("same", [(3, 2)])
+    assert found[1][0] == "subset" and found[1][1][0][0] in (0, 3)
+    alone = cover.explain(m, np.array([1, 1, 1, 0, 0], bool), np.array([0]))
+    assert alone == {0: ("union", [(1, 1), (2, 1)])}
 
 
 def test_load_folds_grouped_tests_into_one_row(tmp_path):
@@ -374,23 +393,22 @@ def test_exact_fingerprint_ignores_local_names_and_temporaries():
 
 
 @pytest.mark.parametrize(
-    "body,checks",
+    "body,count",
     [
-        ("assert f(1) == 2", True),
-        ("with pytest.raises(ValueError):\n        f(0)", True),
-        ("np.testing.assert_allclose(f(1), 2)", True),
-        ("mock.assert_called_once()", True),
-        ("check_frame(f(1))", True),
-        ("self.verifyEqual(f(1), 2)", True),
-        ("pytest.fail('no')", True),
-        ("f(1)", False),
-        ("x = f(1)\n    print(x)", False),
+        ("assert f(1) == 2", 1),
+        ("with pytest.raises(ValueError):\n        f(0)", 1),
+        ("np.testing.assert_allclose(f(1), 2)", 1),
+        ("mock.assert_called_once()", 1),
+        ("check_frame(f(1))", 1),
+        ("self.verifyEqual(f(1), 2)", 1),
+        ("pytest.fail('no')", 1),
+        ("assert f(1) == 2\n    assert f(2) == 3\n    check(f(3))", 3),
+        ("f(1)", 0),
+        ("x = f(1)\n    print(x)", 0),
     ],
 )
-def test_asserts_tells_a_test_that_checks_from_one_that_only_runs(
-    tmp_path, body, checks
-):
+def test_checks_counts_what_a_test_asserts(tmp_path, body, count):
     (tmp_path / "test_x.py").write_text(f"def test_it():\n    {body}\n")
-    assert asserts(tmp_path, "test_x.py::test_it[case]") is checks
-    assert asserts(tmp_path, "test_x.py::test_missing") is True
-    assert asserts(tmp_path, "nowhere.py::test_it") is True
+    assert checks(tmp_path, "test_x.py::test_it[case]") == count
+    assert checks(tmp_path, "test_x.py::test_missing") == 1
+    assert checks(tmp_path, "nowhere.py::test_it") == 1

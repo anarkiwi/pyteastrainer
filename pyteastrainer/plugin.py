@@ -20,8 +20,8 @@ import pytest
 
 from . import __version__, cover, options
 from .exempt import CHECKED_KINDS, KINDS, NO_REASON, exemption
-from .fingerprint import asserts, clear_cache, fingerprint_for, parametrize_groups
-from .isolate import import_all
+from .fingerprint import checks, clear_cache, fingerprint_for, parametrize_groups
+from .isolate import import_all, reseed
 from .options import (
     BASELINE_KEYS,
     _axes,
@@ -90,7 +90,10 @@ def row_keys(items, cases: str, axes) -> Dict[str, str]:
     return out
 
 
-def _looks_like_test_file(path: str) -> bool:
+def looks_like_test_file(path: str, own: bool = True) -> bool:
+    """Whether ``path`` is test code or an installed package; ``own`` also counts this
+    plugin, which the plugin's tracer would otherwise measure when it is under the rootdir.
+    """
     p = path.replace("\\", "/")
     name = p.rsplit("/", 1)[-1]
     return (
@@ -100,7 +103,7 @@ def _looks_like_test_file(path: str) -> bool:
         or name.endswith("_test.py")
         or name == "conftest.py"
         or "/site-packages/" in p
-        or p.startswith(_SELF_DIR)
+        or (own and p.startswith(_SELF_DIR))
     )
 
 
@@ -140,6 +143,7 @@ class Recorder:
         self.active: Dict[int, str] = {}
         self.rows: Dict[str, str] = {}
         self.caches: List[object] = []
+        self.seed: Optional[int] = _opt(config, "seed")
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, items) -> None:
@@ -170,6 +174,8 @@ class Recorder:
     def pytest_runtest_setup(self, item: pytest.Item) -> None:
         for cache in self.caches:
             cache.cache_clear()
+        if self.seed is not None:
+            reseed(self.seed, item.nodeid)
         self._enter(item, "setup")
 
     @pytest.hookimpl(tryfirst=True)
@@ -356,7 +362,9 @@ class Gate:
                 f"baseline {path} was written by pyteastrainer {wrote or 'unknown'}, "
                 f"this is {__version__}: regenerate it with --strain-update-baseline"
             )
-        return {k: set(doc.get(k, [])) for k in BASELINE_KEYS}
+        return {k: set(doc.get(k, [])) for k in BASELINE_KEYS} | {
+            "exempt": set(doc["exempt"]) if "exempt" in doc else None
+        }
 
     def _write_record(self) -> None:
         path = _resolve(self.config, _opt(self.config, "record"))
@@ -421,7 +429,7 @@ class Gate:
         measured = {
             (root / f).resolve()
             for f in m.files
-            if f and not _looks_like_test_file(str(root / f))
+            if f and not looks_like_test_file(str(root / f), self.cov is not None)
         }
         unique = cover.essential(m)
         index = {t: i for i, t in enumerate(m.tests)}
@@ -450,7 +458,7 @@ class Gate:
                 )
                 text = "is strain_exempt(kind='outside') " + text
                 out.append(self._finding(t, "exempt_kind", text))
-            if kind in CHECKED_KINDS and not asserts(root, t):
+            if kind in CHECKED_KINDS and not checks(root, t):
                 text = f"is strain_exempt(kind={kind!r}) but makes no assertion: "
                 text += "assert what it holds or remove the mark"
                 out.append(self._finding(t, "exempt_no_assert", text))
@@ -483,14 +491,16 @@ class Gate:
             tests=members,
             durations=durations,
             exempt=exempt,
-            keep_file=lambda p: not _looks_like_test_file(p),
+            keep_file=lambda p: not looks_like_test_file(p, self.cov is not None),
             root=str(cfg.rootpath) + os.sep,
             shared=self.fixtures,
             group=self.rows,
         )
-        m.unchecked = np.array([not asserts(cfg.rootpath, t) for t in m.tests], bool)
+        m.checks = np.array([checks(cfg.rootpath, t) for t in m.tests], np.int64)
         baseline = self._baseline()
         base = baseline or {k: set() for k in BASELINE_KEYS}
+        known = base.get("exempt")
+        new_exempt = [] if known is None else sorted(set(exempt) - known)
         limit = _opt(cfg, "max_time")
         slow = m.cost > (np.inf if limit is None else limit)
         sol = cover.min_cover(
@@ -528,7 +538,11 @@ class Gate:
             )
             for k in BASELINE_KEYS
         }
-        fixed = sorted(set().union(*(base[k] - set(lists[k]) for k in BASELINE_KEYS)))
+        lists["exempt"] = sorted(exempt)
+        fixed = sorted(
+            set().union(*(base[k] - set(lists[k]) for k in BASELINE_KEYS))
+            | ((known or set()) - set(exempt))
+        )
         if fixed:
             self.notes.append(
                 f"{len(fixed)} baseline entries are fixed; lock in with --strain-update-baseline"
@@ -542,6 +556,7 @@ class Gate:
             )
             self.notes.append(f"baseline written to {bp}")
             base = {k: set(v) for k, v in lists.items()}
+            new_exempt = []
         for a in actions:
             a["baseline"] = (
                 a["nodeid"] in base["slow" if a["kind"] == "slow" else "accepted"]
@@ -554,6 +569,11 @@ class Gate:
                 f"exempt: {len(exempt):,} tests are strain_exempt, over "
                 f"strain_max_exempt = {cap:,}"
             )
+        extra += [
+            f"exempt: {t} is newly strain_exempt: remove the mark, or accept it with "
+            "--strain-update-baseline"
+            for t in new_exempt
+        ]
         if cfg.getoption("--strain-strict-baseline") or cfg.getini(
             "strain_strict_baseline"
         ):
@@ -568,10 +588,24 @@ class Gate:
             violations += ["parametrize: " + ", ".join(g["members"]) for g in merges]
         self.red = bool(violations)
         speed = self._speed(m, kept & ~slow)
+        pushes: Dict[str, List[str]] = defaultdict(list)
+        for a in actions:
+            for t in a["because_of_exempt"]:
+                pushes[t].append(a["nodeid"])
+        rivals = cover.explain(
+            m,
+            np.ones(len(m.tests), bool),
+            np.flatnonzero(m.exempt & (cover.essential(m) == 0)),
+        )
+        folded: Dict[str, List[str]] = defaultdict(list)
+        for t in sorted(members):
+            if t in self.rows:
+                folded[self.rows[t]].append(t)
         self.report = {
             "version": __version__,
             "mode": "branch" if m.branch else "line",
             "source": self.source,
+            "data": str(path),
             "metrics": {
                 "tests": len(m.tests),
                 "elements": m.elements,
@@ -596,6 +630,15 @@ class Gate:
             "no_coverage": no_cov,
             "exempt": {t: i["reason"] for t, i in sorted(exempt.items())},
             "exempt_kind": {t: i["kind"] for t, i in sorted(exempt.items())},
+            "exempt_new": new_exempt,
+            "exempt_pushes": dict(sorted(pushes.items())),
+            "exempt_covered_by": {
+                m.tests[t]: [
+                    m.tests[k] for k, _ in (why[:1] if kind == "same" else why)
+                ]
+                for t, (kind, why) in sorted(rivals.items())
+            },
+            "rows": dict(folded),
             "slow": speed,
             "kept": [t for t, k in zip(m.tests, kept) if k],
         }
@@ -627,7 +670,7 @@ class Gate:
     def _actions(self, m, kept, slow, limit, passed) -> List[dict]:
         unit, one, root = m.unit, _one(m.unit), self.config.rootpath
         held = {t for t, e in zip(m.tests, m.exempt) if e}
-        bare = {t for t, u in zip(m.tests, m.unchecked) if u}
+        bare = {t for t, c in zip(m.tests, m.checks) if c == 0}
 
         def caveats(names):
             kept_by_mark = [y for y in names if y in held]
@@ -775,6 +818,19 @@ class Gate:
                 (f"  parametrize: merge {names} into one test:", {"red": self.red})
             )
             out.extend((f"      {line}", {}) for line in g["code"].splitlines())
+        pushed = self.report["exempt_pushes"]
+        if pushed:
+            gone = len({t for names in pushed.values() for t in names})
+            most = sorted(pushed, key=lambda t: (-len(pushed[t]), t))[:3]
+            out.append(
+                (
+                    f"{_n(len(pushed), 'strain_exempt tests')} "
+                    f"make{'s' if len(pushed) == 1 else ''} {_n(gone, 'tests')} "
+                    "redundant by coverage (exempt_pushes in the report), most: "
+                    + ", ".join(f"{t} ({len(pushed[t])})" for t in most),
+                    {},
+                )
+            )
         accepted = len(actions) - len(todo)
         if any(not a["kind"].startswith(("slow", "exempt")) for a in todo):
             also = f" and the {accepted} baseline-accepted tests" if accepted else ""

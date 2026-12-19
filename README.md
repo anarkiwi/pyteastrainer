@@ -28,7 +28,8 @@ Apply every action and rerun; `cd demo && pytest --strain` reproduces the full
 output. Coverage cannot see what a test asserts, so a finding says a test is
 redundant *by coverage*: fold each input or assertion the named test lacks
 into it before deleting anything. The cover prefers tests that assert over
-tests that only run code.
+tests that only run code, and among covers of one size the tests that assert
+most.
 
 ## Rows and exemptions
 
@@ -45,8 +46,10 @@ tests that only run code.
 `@pytest.mark.strain_exempt(kind=..., reason=...)` keeps a test other tests
 make redundant. The gate fails a mark with no kind or reason, a `value` or
 `differential` test that asserts nothing, an `outside` path that is missing or
-measured, a mark the test does not need, and more exempt tests than
-`strain_max_exempt`. See
+measured, a mark the test does not need, an exempt test the baseline does not
+record, and more exempt tests than `strain_max_exempt`.
+`python -m pyteastrainer.mutate` checks that a `value` or `differential` test
+fails on a source change the tests covering it pass. See
 [docs/adopting.md](docs/adopting.md#rows-first-exemptions-last).
 
 ## Options
@@ -62,8 +65,8 @@ measured, a mark the test does not need, and more exempt tests than
 | `--strain-max-time S` (`strain_max_time`) | off | Tests slower than S are RED |
 | `--strain-max-exempt N` (`strain_max_exempt`) | off | More than N exempt tests are RED |
 | `--strain-parametrize` (`strain_parametrize`) | `fail` | Parametrize merge suggestions: `fail`, `warn`, `off` |
-| `--strain-baseline FILE` (`strain_baseline`) | none | Accepted findings; only new ones fail |
-| `--strain-update-baseline` | | Write current findings to the baseline |
+| `--strain-baseline FILE` (`strain_baseline`) | none | Accepted findings and exempt tests; only new ones fail |
+| `--strain-update-baseline` | | Write current findings and exempt tests to the baseline |
 | `--strain-strict-baseline` (`strain_strict_baseline`) | off | Baseline entries that are fixed or gone are RED |
 | `--strain-time-limit S` (`strain_time_limit`) | 60 | HiGHS seconds per solver stage |
 | `--strain-report FILE` (`strain_report`) | none | JSON report |
@@ -75,12 +78,14 @@ measured, a mark the test does not need, and more exempt tests than
 | `--strain-merge GLOB` | none | Gate on shard records and `--strain-data` instead of this run |
 | `--strain-data FILE` (`strain_data`) | `.coverage` | Combined coverage database for `--strain-merge` |
 | (`strain_isolate`) | none | Packages to import whole at collection and whose caches to clear before each test |
+| `--strain-seed N` (`strain_seed`) | off | Seed `random` and `numpy.random` from N and the test id before each test |
 
 ## Tools
 
 ```
 python -m pyteastrainer.survey . --baseline .strain-baseline.json   # marks and shares, without running tests
 python -m pyteastrainer.cover A.db --diff B.db                      # tests whose coverage differs between two runs
+python -m pyteastrainer.mutate strain-report.json                   # exempt tests that kill no mutant their rivals pass
 python -m pyteastrainer.cover .coverage --junit junit.xml           # offline solve
 ```
 

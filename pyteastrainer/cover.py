@@ -31,7 +31,8 @@ class Matrix:
     """Tests x merged-elements incidence; ``weight`` counts original elements per column.
 
     ``efile``/``eline``/``column`` give each original element's file, line and merged column.
-    ``unchecked`` marks rows whose test makes no assertion; the cover keeps as few as it can.
+    ``checks`` counts the assertions each row's test makes; the cover keeps as few tests
+    with none as it can, and among covers of equal size the one that makes the most.
     """
 
     tests: List[str]
@@ -45,7 +46,7 @@ class Matrix:
     eline: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     column: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))
     excluded: List[str] = field(default_factory=list)
-    unchecked: Optional[np.ndarray] = None
+    checks: Optional[np.ndarray] = None
 
     @property
     def elements(self) -> int:
@@ -280,16 +281,17 @@ def min_cover(
     slow: Optional[np.ndarray] = None,
 ) -> Solution:
     """Keep every element covered; lexicographically minimise slow tests kept, baseline
-    tests kept, tests kept that make no assertion, then ``order``. Exempt tests are
-    forced in. When every other test is essential the full suite is the only cover, so
-    no solve is needed.
+    tests kept, tests kept that make no assertion, then ``order``, where ``count`` is
+    followed by the most assertions kept. Exempt tests are forced in. When every other
+    test is essential the full suite is the only cover, so no solve is needed.
     """
     n = len(m.tests)
     if (essential(m)[~m.exempt] > 0).all():
         return Solution(np.ones(n, bool), "every test essential", 0.0, True)
-    stages = [slow, baseline, m.unchecked] + [
-        {"count": np.ones(n), "time": m.cost}[o] for o in order
-    ]
+    checks = None if m.checks is None else np.asarray(m.checks, float)
+    by = {"count": [np.ones(n), None if checks is None else -checks], "time": [m.cost]}
+    stages = [slow, baseline, None if checks is None else checks == 0]
+    stages += [c for o in order for c in by[o]]
     objectives = [np.asarray(c, float) for c in stages if c is not None and c.any()]
     x, status, gap, optimal = _lexicographic(
         objectives,
@@ -330,14 +332,16 @@ def partial_cover(m: Matrix, fraction: float, time_limit: float = 60.0) -> Solut
 
 
 def explain(
-    m: Matrix, kept: np.ndarray
+    m: Matrix, kept: np.ndarray, only: Optional[np.ndarray] = None
 ) -> Dict[int, Tuple[str, List[Tuple[int, int]]]]:
     """Why each dropped test is redundant given ``kept``: ``same``, ``subset`` or ``union``.
 
     Returns ``(kind, [(kept_test, elements), ...])``; ``same`` lists every identical kept
     test, ``subset`` the smallest superset, ``union`` a greedy cover of the test's elements.
+    ``only`` explains those tests instead, each against the kept tests other than itself.
     """
-    k_idx, d_idx = np.flatnonzero(kept), np.flatnonzero(~kept)
+    k_idx = np.flatnonzero(kept)
+    d_idx = np.flatnonzero(~kept) if only is None else np.asarray(only, np.int64)
     ak = m.a[k_idx].astype(float).tocsc()
     size = m.a.getnnz(axis=1)
     over = (m.a[d_idx].astype(float) @ ak.T).tocsr()
@@ -347,7 +351,7 @@ def explain(
         cols = m.a.indices[m.a.indptr[t] : m.a.indptr[t + 1]]
         total = int(m.weight[cols].sum())
         row = over[i]
-        sup = row.indices[row.data == size[t]]
+        sup = row.indices[(row.data == size[t]) & (k_idx[row.indices] != t)]
         if sup.size:
             sizes = size[k_idx[sup]]
             same = sup[sizes == size[t]]
@@ -360,7 +364,7 @@ def explain(
         left = m.weight[cols].copy()
         picks = []
         while left.any():
-            gain = sub @ left
+            gain = np.where(k_idx == t, 0, sub @ left)
             j = int(np.argmax(gain))
             if gain[j] == 0:
                 break
@@ -426,9 +430,7 @@ def save(path, m: Matrix) -> None:
         indices=m.a.indices,
         shape=np.array(m.a.shape),
         branch=m.branch,
-        unchecked=(
-            np.zeros(len(m.tests), bool) if m.unchecked is None else m.unchecked
-        ),
+        checks=np.ones(len(m.tests), np.int64) if m.checks is None else m.checks,
     )
 
 
@@ -445,7 +447,7 @@ def load_npz(path) -> Matrix:
             z["weight"],
             z["exempt"],
             branch=bool(z["branch"]),
-            unchecked=z["unchecked"] if "unchecked" in z else None,
+            checks=z["checks"] if "checks" in z else None,
         )
 
 

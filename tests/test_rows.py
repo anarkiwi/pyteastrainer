@@ -48,6 +48,12 @@ def test_function_rows_judge_a_parametrized_test_whole(project):
     assert report["kept"] == ["test_mod.py::test_each"]
     assert report["gate"]["violations"] == ["test_mod.py::test_neg"]
     assert report["metrics"]["tests"] == 2
+    assert by_case["rows"] == {}
+    assert report["rows"] == {
+        "test_mod.py::test_each": [
+            f"test_mod.py::test_each[{n}]" for n in (-1, 0, 1, 2)
+        ]
+    }
     r.stdout.fnmatch_lines(["2 passed tests cover * branches; 1 of them*"])
 
 

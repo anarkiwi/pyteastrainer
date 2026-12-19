@@ -49,6 +49,12 @@ VALUED = {
         "What one row is: case (each parametrize case) or function (all its cases).",
     ),
     "max_exempt": (int, None, "N", "Fail when more than N tests are strain_exempt."),
+    "seed": (
+        int,
+        None,
+        "N",
+        "Seed random and numpy.random from N and the test id before each test.",
+    ),
     "record": (
         str,
         None,

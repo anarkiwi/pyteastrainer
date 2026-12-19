@@ -50,7 +50,14 @@ The objectives are solved lexicographically, each stage adding
 2. `Σ_{t ∈ baseline} x_t` — only with a baseline: accepted tests are dropped
    wherever other tests cover them. This precedes the duration objective so
    that timing noise never decides which of two equivalent tests is a violation.
-3. the configured order: `Σ x_t` then `Σ d_t x_t` (`count,time`), or the reverse.
+3. `Σ_{t : k_t = 0} x_t`, where `k_t` is the number of checks test `t` makes
+   (`assert` statements and calls named like one, read from its source): a
+   test that only runs code is kept only where nothing that asserts reaches
+   the same elements.
+4. the configured order: `Σ x_t` then `Σ d_t x_t` (`count,time`), or the
+   reverse. The count stage is followed by `−Σ k_t x_t`, so among covers of the
+   same size the one whose tests make the most checks is kept, and the test a
+   finding names as the replacement is the one that asserts most.
 
 Every stage runs HiGHS with `mip_rel_gap = 0`. The drop list is `{t : x_t = 0}`.
 If `--strain-time-limit` stops a stage, the incumbent still satisfies

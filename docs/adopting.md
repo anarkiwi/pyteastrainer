@@ -33,7 +33,7 @@ records into its own context, credited to every test that uses it.
 | A module's top-level lines credited to whichever test imported it first | lazy imports | `strain_isolate = PACKAGE` imports every module of the package at collection, under `--strain` and `--strain-record` only, and fails the run if one cannot be imported |
 | A cached function's body credited to its first caller | `functools.lru_cache` and `functools.cache` | `strain_isolate` calls `cache_clear()` on every such object the package's modules and classes hold before each test |
 | The same for hand-rolled memo dicts and once-only flags (`if not _LOADED:`) | module state | an autouse fixture of your own that resets them |
-| Branches that vary run to run inside one test | seeds from the OS | draw seeds through one helper that is fixed by an environment variable plus the test id when the gated job sets it, and from the OS otherwise; keep one job that runs with OS seeds |
+| Branches that vary run to run inside one test | seeds from the OS | `strain_seed = N` seeds `random` and `numpy.random` from `N` and the test id before each test, under `--strain` and `--strain-record` only. Generators it does not reach (`numpy.random.default_rng()`, torch) need a helper of your own that does the same; keep one job that runs with OS seeds |
 | Arcs that vary with timing | polling loops, signals, deadlines | leave them; with a baseline they matter only if a kept test's only unique arcs are timing arcs |
 
 A test that covers nothing usually tests code coverage is not measuring. Fix
@@ -115,14 +115,34 @@ mark on a test that reaches something no other test does, which would be kept
 without it (`exempt_unneeded`). `strain_max_exempt = N` fails the run when more
 than `N` tests are exempt; set it to the current count so the number only
 falls. The summary line and the report's `metrics` give the count, its share
-and the count by kind.
+and the count by kind. With a baseline, the exempt tests are recorded in it,
+and a test that is exempt but not recorded fails the run until
+`--strain-update-baseline` adds it, so a new exemption is a line in a reviewed
+diff.
 
 "Asserts a value coverage cannot see" is true of every assertion, so it is not
 a reason on its own. Use `value` when the row and axis answers do not fit, and
 say in the reason what the assertion would catch. An exempt test is kept
 unconditionally, and every test whose branches it reaches is then reported as
 redundant to it; those findings say "is kept by strain_exempt" and list the
-test in `because_of_exempt`, so the cost of each mark is visible.
+test in `because_of_exempt`. The report's `exempt_pushes` maps each exempt
+test to the tests it makes redundant, and the run prints the marks that push
+out the most, so the cost of each mark is visible.
+
+A `value` or `differential` claim can be checked rather than trusted:
+
+```
+python -m pyteastrainer.mutate strain-report.json -- --no-cov
+```
+
+For each such exempt test that other tests cover (`exempt_covered_by` in the
+report), it changes the source lines the test reaches one operator or
+constant at a time, in the importing process only, and runs the test and the
+tests that cover it. The test earns its place when it fails on a change those
+tests pass. It exits 1 when a test kills no mutant its rivals pass: fold what
+it asserts into them or remove the mark. `--test NAME` checks any test or row
+the report names, such as a finding you doubt; arguments after `--` go to
+every pytest run.
 
 `python -m pyteastrainer.survey . --baseline FILE` lists every mark with its
 kind and reason, and the share of test functions that are exempt, accepted in
@@ -172,13 +192,15 @@ and pass under the next.
    remove it if the reason is a subprocess, a script or a JIT kernel; fold the
    test into its neighbour if it is another input; otherwise type it.
 4. Replace conftest code that imports every module and clears `functools`
-   caches with `strain_isolate = PACKAGE`. Keep your own resets of memo dicts,
-   flags and seeds.
+   caches with `strain_isolate = PACKAGE`, and code that seeds `random` and
+   `numpy.random` per test with `strain_seed = N`. Keep your own resets of
+   memo dicts, flags and other generators.
 5. Regenerate the baseline with CI's exact command and
    `--strain-update-baseline`. Row names and the cover's preference for tests
    that assert both changed, so entries move.
 6. Set `strain_max_exempt` to the exempt count the run prints and
-   `strain_strict_baseline = true`.
+   `strain_strict_baseline = true`. The baseline now lists the exempt tests;
+   a later mark that is not in it fails the run.
 7. Action lines now start `redundant by coverage:` instead of `delete`; update
    anything that parses them. The JSON report's `exempt` values are still the
    reasons; kinds are in `exempt_kind`.

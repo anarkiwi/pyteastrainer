@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import importlib
 import pkgutil
+import random
 import sys
 import types
+import zlib
 from typing import Dict, List
 
+import numpy as np
 import pytest
+
+
+def reseed(seed: int, nodeid: str) -> int:
+    """Seed ``random`` and ``numpy.random`` from ``seed`` and the test id, so a test
+    draws the same values whichever tests ran before it; return the seed used."""
+    value = (zlib.crc32(nodeid.encode()) ^ seed) & 0xFFFFFFFF
+    random.seed(value)
+    np.random.seed(value)
+    return value
 
 
 def import_all(packages) -> List[object]:
