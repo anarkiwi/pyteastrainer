@@ -1,5 +1,5 @@
 {
-  "version": "0.6.0",
+  "version": "0.7.0",
   "accepted": [
     "pyproject.toml::pysayme",
     "tests/test_cover.py::test_among_covers_of_one_size_the_cover_keeps_the_most_assertions",
