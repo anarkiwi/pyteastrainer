@@ -6,6 +6,7 @@ import sys
 import pytest
 
 from conftest import DUPES, SRC as SRC_MOD
+from pyteastrainer import cover
 
 OFF = ("--strain-parametrize", "off")
 
@@ -280,6 +281,10 @@ def test_select_deselects_outside_the_optimal_suite(project):
         ]
     )
     assert "pyteastrainer: " not in r.stdout.str()
+    path = pytester.path / ".pytest_cache/d/pyteastrainer/matrix.npz"
+    matrix = cover.load_npz(path)
+    matrix.cost.fill(1)
+    cover.save(path, matrix)
     r = pytester.runpytest("--strain-select", "--strain-select-coverage", "0.5")
     outcomes = r.parseoutcomes()
     assert outcomes["passed"] == 1 and outcomes["deselected"] == 6

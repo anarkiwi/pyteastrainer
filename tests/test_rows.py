@@ -74,6 +74,7 @@ def test_function_rows_judge_a_parametrized_test_whole(project):
     }
     (overlap,) = report["case_overlaps"]
     assert overlap["nodeid"] == second and overlap["because_of"] == [first]
+    assert report["skipped_computations"] == {"folded": 0, "unmatched": 1}
     same, different, seed = report["computations"]
     assert same["recommendation"] == "share_setup"
     assert same["same_assertion_source"] and same["differing_parameters"] == ["n"]
@@ -120,9 +121,18 @@ def test_an_axis_folds_the_cases_coverage_cannot_tell_apart(project, monkeypatch
     r = run(*args)
     assert r.ret == 1
     assert len(_report(pytester)["gate"]["violations"]) == 3
-    r = run(*args, "--strain-axis", "backend")
+    scopes = ["test_mod.py::test_pos[native]", "test_mod.py::test_pos[python]"]
+    (pytester.path / "axis.json").write_text(
+        json.dumps(
+            {"cross_tests": [{"scopes": scopes, "argument": None, "saving_s": 1}]}
+        ),
+        encoding="utf-8",
+    )
+    r = run(*args, "--strain-axis", "backend", "--strain-pysayme=axis.json")
     assert r.ret == 0, r.stdout.str()
     report = _report(pytester)
+    assert report["skipped_computations"] == {"folded": 1, "unmatched": 0}
+    assert not report["computations"]
     assert report["kept"] == [
         "test_mod.py::test_kind[-1-neg]",
         "test_mod.py::test_kind[0-zero]",
@@ -239,11 +249,15 @@ def test_plain():
 
 def test_case_audit_folds_only_backend_and_reports_subset(project):
     pytester = project("""
-@pytest.mark.parametrize("n", [1,2])
-def test_each(n):
+@pytest.mark.parametrize("data", [[1], [2], [3], [4]], ids=list("abcd"))
+def test_steps(data,request):
+    n=data.pop()
+    request.addfinalizer(lambda: data.append(n))
     assert classify(0) == "zero"
-    if n==2:
-        assert classify(1) == "pos"
+    if n>=3:
+        assert classify(-1)=="neg"
+    if n==4:
+        assert classify(1)=="pos"
 """)
     pytester.makeconftest(BACKEND)
     r = pytester.runpytest(
@@ -251,12 +265,18 @@ def test_each(n):
         "--strain-cases=function",
         "--strain-axis=backend",
         "--strain-report=r.json",
+        "--strain-summary=summary.md",
         *OFF,
     )
     assert r.ret == 0
     report = _report(pytester)
-    (overlap,) = report["case_overlaps"]
-    assert overlap["kind"] == "subset"
-    assert overlap["nodeid"] == "test_mod.py::test_each[1]"
-    assert len(overlap["members"]) == 2
-    assert len(report["case_rows"]) == 2
+    (group,) = report["case_groups"]
+    assert group["subset"] == 3 and group["equal"] == 0
+    assert group["representative"] == "test_mod.py::test_steps[d]"
+    assert group["differing_parameters"] == ["data"]
+    assert len(report["case_rows"]) == 4
+    for item in report["case_overlaps"]:
+        assert item["because_of"] == [group["representative"]]
+        assert len(item["members"]) == 2
+        assert report["folded_parameters"][item["nodeid"]] == ["backend"]
+    assert group["representative"] in (pytester.path / "summary.md").read_text()

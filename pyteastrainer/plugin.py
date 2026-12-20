@@ -18,7 +18,7 @@ import coverage
 import numpy as np
 import pytest
 
-from . import __version__, cover, options, review
+from . import __version__, compute, cover, options, review
 from .review import looks_like_test_file, row_keys
 from .exempt import CHECKED_KINDS, KINDS, NO_REASON, exemption
 from .fingerprint import checks, clear_cache, fingerprint_for, parametrize_groups
@@ -97,6 +97,7 @@ class Recorder:
         self.rows: Dict[str, str] = {}
         self.axes: Dict[str, str] = {}
         self.caches: List[object] = []
+        self.params: dict = {}
         self.seed: Optional[int] = _opt(config, "seed")
 
     @pytest.hookimpl(tryfirst=True)
@@ -135,6 +136,10 @@ class Recorder:
             cache.cache_clear()
         if self.seed is not None:
             reseed(self.seed, item.nodeid)
+        if hasattr(item, "callspec") and (
+            _opt(self.config, "record") or compute.enabled(self.config)
+        ):
+            self.params = review.parameters(item.callspec.params)
         self._enter(item, "setup")
 
     @pytest.hookimpl(tryfirst=True)
@@ -194,7 +199,7 @@ class Recorder:
         if item.nodeid in self.rows:
             report.strain_row = self.rows[item.nodeid]
         if report.when == "call" and hasattr(item, "callspec"):
-            report.strain_params = review.parameters(item.callspec.params)
+            report.strain_params = self.params
         if item.nodeid in self.axes:
             report.strain_axis_row = self.axes[item.nodeid]
         mark = item.get_closest_marker("strain_exempt")
@@ -460,8 +465,7 @@ class Gate:
             durations[self.rows.get(t, t)] += self.durations[t]
             if t in self.exempt:
                 exempt.setdefault(self.rows.get(t, t), self.exempt[t])
-        trace = _opt(cfg, "pysayme")
-        detail = trace or _opt(cfg, "report")
+        detail = compute.enabled(cfg)
         advice = {}
         m = cover.load(
             str(path),
@@ -474,17 +478,10 @@ class Gate:
             group=None if detail else self.rows,
         )
         if detail:
-            advice = review.advise(
-                cfg.rootpath,
-                m,
-                self.axes,
-                self.params,
-                _resolve(cfg, trace) if trace else None,
+            matrix, checks_by_case, advice = review.advise(
+                cfg.rootpath, m, self.axes, self.params
             )
-            self.notes.append(
-                f"advisory: {len(advice['case_overlaps'])} overlapping cases, "
-                f"{len(advice['computations'])} shared computation groups"
-            )
+            evidence = (matrix, checks_by_case, self.axes, self.params)
             m = review.fold(m, self.rows, durations, exempt)
         m.checks = np.array([checks(cfg.rootpath, t) for t in m.tests], np.int64)
         baseline = self._baseline()
@@ -633,6 +630,14 @@ class Gate:
             "slow": speed,
             "kept": [t for t, k in zip(m.tests, kept) if k],
         }
+        if detail:
+            compute.finish(
+                cfg,
+                self.report,
+                evidence,
+                {t: self.durations[t] for t in members},
+                self.notes,
+            )
         self._render(
             m,
             passed,
@@ -642,7 +647,9 @@ class Gate:
             merges if mode != "off" else [],
             [] if update else extra,
         )
-        rp = _opt(cfg, "report")
+        rp = _opt(cfg, "report") or (
+            "strain-report.json" if cfg.getoption("--strain-compute") else None
+        )
         if rp:
             out = _resolve(cfg, rp)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -930,6 +937,9 @@ def pytest_configure(config: pytest.Config) -> None:
         + "; ".join(f"{k} ({v})" for k, v in KINDS.items())
         + ". It still counts toward coverage, so it can make other tests redundant.",
     )
+    if os.environ.get("PYTEASTRAINER_CHILD") == "1":
+        return
+    compute.validate(config)
     strain, select = config.getoption("--strain"), config.getoption("--strain-select")
     if not hasattr(config, "workerinput"):
         check_spaced_paths(config)
