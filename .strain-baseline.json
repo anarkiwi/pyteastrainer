@@ -1,5 +1,5 @@
 {
-  "version": "0.4.0",
+  "version": "0.5.0",
   "accepted": [
     "pyproject.toml::pysayme",
     "tests/test_cover.py::test_among_covers_of_one_size_the_cover_keeps_the_most_assertions",
@@ -42,7 +42,6 @@
     "tests/test_mutate.py::test_verify_stops_at_the_first_mutant_only_the_subject_kills",
     "tests/test_plugin.py::test_a_spaced_path_outside_the_project_is_rejected",
     "tests/test_plugin.py::test_baseline_cycle",
-    "tests/test_plugin.py::test_duplicate_action",
     "tests/test_plugin.py::test_exempt_test_with_no_coverage_is_kept",
     "tests/test_plugin.py::test_exempt_twin_makes_the_copy_redundant",
     "tests/test_plugin.py::test_failed_and_xfailed_tests_are_ignored",
@@ -67,7 +66,6 @@
     "tests/test_ratchet.py::test_mutation_verifies_a_value_exemption_from_the_gates_own_report",
     "tests/test_ratchet.py::test_the_report_says_what_an_exemption_pushes_out_and_what_covers_it",
     "tests/test_rows.py::test_an_axis_a_test_does_not_take_leaves_its_name_alone",
-    "tests/test_rows.py::test_an_axis_folds_the_cases_coverage_cannot_tell_apart",
     "tests/test_rows.py::test_function_rows_come_from_the_ini_and_survive_a_failed_case",
     "tests/test_rows.py::test_merge_refuses_records_with_different_rows",
     "tests/test_rows.py::test_shards_carry_their_rows_into_the_merge",

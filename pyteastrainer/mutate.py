@@ -214,7 +214,7 @@ def subjects(
     if named:
         flagged = {
             a.get("nodeid"): list(a.get("because_of") or [])
-            for a in report.get("actions") or []
+            for a in [*report.get("case_overlaps", []), *report.get("actions", [])]
         }
         return [(t, list(covered.get(t) or flagged.get(t) or [])) for t in named]
     wanted = set(kinds)
@@ -487,7 +487,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with tempfile.TemporaryDirectory() as workdir:
         run = partial(run_child, root, workdir, args.timeout, extra)
         results = verify_all(
-            todo, report.get("rows") or {}, elements, root, args.max_mutants, run
+            todo,
+            {**report.get("rows", {}), **report.get("case_rows", {})},
+            elements,
+            root,
+            args.max_mutants,
+            run,
         )
     for result in results:
         print(line_for(result))

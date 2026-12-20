@@ -174,14 +174,14 @@ def checks(root: Path, nodeid: str) -> int:
     fn = _function(root, nodeid)
     if fn is None:
         return 1
-    found = 0
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Assert):
-            found += 1
-        elif isinstance(node, ast.Call):
-            name = ast.unparse(node.func).rpartition(".")[2].lower()
-            found += "assert" in name or name.startswith(CHECK_PREFIXES)
-    return found
+    return sum(map(_is_check, ast.walk(fn)))
+
+
+def _is_check(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call):
+        name = ast.unparse(node.func).rpartition(".")[2].lower()
+        return "assert" in name or name.startswith(CHECK_PREFIXES)
+    return isinstance(node, ast.Assert)
 
 
 def _param_name(node: ast.AST, parents: dict, taken: set) -> str:
@@ -281,3 +281,16 @@ def parametrize_groups(
         if code:
             out.append(([nid for nid, _ in members], code))
     return sorted(out)
+
+
+def assertions(root: Path, nodeid: str) -> list[str]:
+    """Fingerprint checks with literal arguments, comparison operators and tolerances."""
+    fn = _function(root, nodeid)
+    if fn is None:
+        return []
+    mod = _inline_temporaries(_body(fn))
+    return [
+        _digest(ast.dump(node.test if isinstance(node, ast.Assert) else node))
+        for node in ast.walk(mod)
+        if _is_check(node)
+    ]

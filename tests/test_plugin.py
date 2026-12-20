@@ -88,7 +88,14 @@ def test_red_lists_actions_and_deleting_them_turns_green(project):
 
 def test_duplicate_action(project):
     pytester = project(DUPES + 'def test_neg():\n    assert classify(-1) == "neg"\n')
-    r = pytester.runpytest("--strain", *OFF)
+    pair = ["test_mod.py::test_pos", "test_mod.py::test_positive_number"]
+    groups = {"cross_tests": [{"scopes": pair, "argument": None, "saving_s": 1}]}
+    (pytester.path / "groups.json").write_text(json.dumps(groups), encoding="utf-8")
+    r = pytester.runpytest(
+        "--strain", "--strain-report=r.json", "--strain-pysayme=groups.json", *OFF
+    )
+    (group,) = _report(pytester)["computations"]
+    assert group["recommendation"] == "verify_consolidation"
     assert r.ret == 1
     r.stdout.fnmatch_lines(
         [
