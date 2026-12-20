@@ -9,6 +9,10 @@ pip install pyteastrainer
 pytest --strain
 ```
 
+## Audit GitHub Actions
+
+`python -m pyteastrainer.ci OWNER --top 5 --report ci.json` ranks workflows and test time using authenticated `gh`. See [CI audit](docs/ci.md) for log analysis and step mappings.
+
 ## Review repeated work
 
 ```bash
