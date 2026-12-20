@@ -13,6 +13,13 @@ BASELINE_KEYS = ("accepted", "slow")
 
 
 VALUED = {
+    "summary": (str, None, "FILE", "Write an advisory Markdown summary."),
+    "compute_budget": (
+        float,
+        300.0,
+        "SECONDS",
+        "Planning and replay wall time budget.",
+    ),
     "pysayme": (str, None, "FILE", "Join a PySayMe cross-test JSON report."),
     "order": (
         str,
@@ -72,6 +79,7 @@ VALUED = {
 
 
 FLAGS = {
+    "-compute": "Replay selected tests under PySayMe for an advisory report.",
     "": "Record per-test coverage and fail when tests add no coverage.",
     "-lines": "Measure lines instead of branch arcs (own tracer only).",
     "-update-baseline": "Write the current drop list to the baseline; never fails.",
@@ -108,6 +116,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     g = parser.getgroup("pyteastrainer", "minimal-suite gate")
     for name, text in FLAGS.items():
         g.addoption(f"--strain{name}", action="store_true", default=False, help=text)
+    g.addoption(
+        "--strain-compute-include",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Limit replay to matching pytest node IDs (repeatable).",
+    )
     g.addoption(
         "--strain-source",
         action="append",

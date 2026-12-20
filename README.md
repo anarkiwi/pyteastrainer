@@ -9,6 +9,15 @@ pip install pyteastrainer
 pytest --strain
 ```
 
+## Review repeated work
+
+```bash
+pytest --strain --strain-compute --strain-summary=review.md
+```
+
+[Plan a bounded PySayMe replay](docs/review.md) and inspect shared setup,
+case groups and parameter differences in `strain-report.json`.
+
 ## Output
 
 ```
@@ -69,6 +78,10 @@ fails on a source change the tests covering it pass. See
 | `--strain-update-baseline` | | Write current findings and exempt tests to the baseline |
 | `--strain-strict-baseline` (`strain_strict_baseline`) | off | Baseline entries that are fixed or gone are RED |
 | `--strain-time-limit S` (`strain_time_limit`) | 60 | HiGHS seconds per solver stage |
+| `--strain-compute` | off | Replay selected passing tests to discover repeated work |
+| `--strain-compute-budget SECONDS` | 300 | Planning and replay budget |
+| `--strain-compute-include GLOB` | all | Match pytest node IDs for replay, repeatable |
+| `--strain-summary FILE` | none | Write an advisory Markdown summary |
 | `--strain-pysayme FILE` | none | Join [cross-test computation groups](docs/review.md) to the JSON report |
 | `--strain-report FILE` (`strain_report`) | none | JSON report |
 | `--strain-show N` / `--strain-show-slow N` | 20 / 3 | Action lines / advisory speed lines |

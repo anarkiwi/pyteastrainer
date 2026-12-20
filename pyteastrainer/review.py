@@ -2,12 +2,11 @@
 
 from collections import defaultdict
 from dataclasses import replace
-import json
 import os
-import hashlib
 
 import numpy as np
 import pytest
+from pysayme.fingerprint import fingerprint as value_key
 from scipy import sparse
 from tqdm import tqdm
 
@@ -54,16 +53,18 @@ def case_overlaps(matrix, rows):
         np.minimum.at(first, inv, np.arange(len(indices)))
         sizes = unique.getnnz(axis=0)
         overlaps = (unique.astype(float).T @ unique).tocsr()
+        representatives = first.copy()
+        for key in range(len(first)):
+            row = overlaps[key]
+            supersets = row.indices[row.data == sizes[key]]
+            largest = supersets[sizes[supersets] == sizes[supersets].max()]
+            representatives[key] = first[largest].min()
         for pos, i in enumerate(indices):
             key = inv[pos]
-            if first[key] != pos:
-                kind, j = "same", first[key]
-            else:
-                row = overlaps[key]
-                sup = row.indices[(row.data == sizes[key]) & (row.indices != key)]
-                if not sup.size:
-                    continue
-                kind, j = "subset", first[sup[np.argmin(sizes[sup])]]
+            j = representatives[key]
+            if j == pos:
+                continue
+            kind = "same" if inv[j] == key else "subset"
             name = matrix.tests[i]
             findings.append(
                 {
@@ -78,39 +79,61 @@ def case_overlaps(matrix, rows):
 
 
 def parameters(params):
-    """Compare primitive parameter values without running user repr or publishing values."""
-    return {
-        key: (
-            hashlib.blake2b(
-                repr(value).encode("utf-8", "backslashreplace"), digest_size=16
-            ).hexdigest()
-            if type(value) in (int, float, bool, bytes, str, type(None))
-            else None
-        )
-        for key, value in params.items()
-    }
+    """Capture parameter values before test code can mutate them."""
+    return {key: value_key(value) for key, value in params.items()}
 
 
 def differences(names, params):
     values = [params.get(t, {}) for t in names]
-    return sorted(
-        k
-        for k in set().union(*values)
-        if any(v.get(k) is None or v[k] != values[0].get(k) for v in values)
-    )
+    different, unknown = [], []
+    for key in sorted(set().union(*values)):
+        keys = {v.get(key) for v in values}
+        if None in keys:
+            unknown.append(key)
+        if len(keys - {None}) > 1 or any(key not in v for v in values):
+            different.append(key)
+    return {"differing_parameters": different, "unknown_parameters": unknown}
 
 
-def computations(path, matrix, rows, checks, params):
+def families(findings):
+    groups = defaultdict(list)
+    for finding in findings:
+        groups[finding["because_of"][0]].append(finding)
+    result = []
+    for witness, cases in groups.items():
+        result.append(
+            {
+                "representative": witness,
+                "cases": [c["nodeid"] for c in cases],
+                "equal": sum(c["kind"] == "same" for c in cases),
+                "subset": sum(c["kind"] == "subset" for c in cases),
+                "seconds": sum(c["seconds"] for c in cases),
+                **{
+                    key: sorted({name for c in cases for name in c[key]})
+                    for key in ("differing_parameters", "unknown_parameters")
+                },
+            }
+        )
+    return sorted(result, key=lambda row: (-row["seconds"], row["representative"]))
+
+
+def computations(data, matrix, rows, checks, params):
     """Join exact pytest node ids, retaining unmatched consumers as evidence."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))["cross_tests"]
+        data = data["cross_tests"]
         if not isinstance(data, list):
             raise ValueError("expected a list")
         index = {t: i for i, t in enumerate(matrix.tests)}
         result = []
+        skipped = {"folded": 0, "unmatched": 0}
         for group in data:
-            names = sorted({rows.get(t, t) for t in group["scopes"]} & index.keys())
+            consumers = {rows.get(t, t) for t in group["scopes"]}
+            names = sorted(consumers & index.keys())
             if len(names) < 2:
+                if len(names) == len(consumers) == 1:
+                    skipped["folded"] += 1
+                else:
+                    skipped["unmatched"] += 1
                 continue
             a = matrix.a[[index[t] for t in names]]
             counts = a.getnnz(axis=0)
@@ -120,7 +143,12 @@ def computations(path, matrix, rows, checks, params):
             varying = differences(group["scopes"], params)
             if group["argument"] is not None:
                 action = "inspect_inputs"
-            elif common == union and same and not varying:
+            elif (
+                len(names) == len(consumers)
+                and common == union
+                and same
+                and not any(varying.values())
+            ):
                 action = "verify_consolidation"
             else:
                 action = "share_setup"
@@ -128,18 +156,18 @@ def computations(path, matrix, rows, checks, params):
                 dict(
                     group,
                     consumers=names,
-                    differing_parameters=varying,
+                    **varying,
                     coverage_overlap=float(common / union),
                     same_assertion_source=same,
                     recommendation=action,
                 )
             )
-        return sorted(result, key=lambda g: -float(g["saving_s"]))
+        return sorted(result, key=lambda g: -float(g["saving_s"])), skipped
     except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise pytest.UsageError(f"invalid PySayMe report {path}: {exc}") from exc
+        raise pytest.UsageError(f"invalid PySayMe report: {exc}") from exc
 
 
-def advise(root, raw, axes, params, trace):
+def advise(root, raw, axes, params):
     members = defaultdict(list)
     durations = defaultdict(float)
     for t, d in zip(raw.tests, raw.cost):
@@ -151,18 +179,33 @@ def advise(root, raw, axes, params, trace):
     source = {t: fingerprint.assertions(root, t) for t in sorted(functions)}
     checks = {t: source[t.partition("[")[0]] for t in matrix.tests}
     findings = case_overlaps(matrix, members)
+    folded = {t: ids for t, ids in members.items() if len(ids) > 1}
+    within = {}
+    for t, ids in folded.items():
+        within[t] = {
+            k: {params.get(i, {}).get(k) for i in ids}
+            for k in differences(ids, params)["differing_parameters"]
+        }
     for item in findings:
-        item["differing_parameters"] = differences(
-            item["members"] + members[item["because_of"][0]], params
-        )
-    return {
-        "case_overlaps": findings,
-        "case_rows": {k: v for k, v in members.items() if len(v) > 1},
-        "assertions": source,
-        "computations": (
-            computations(trace, matrix, axes, checks, params) if trace else []
-        ),
-    }
+        witness = item["because_of"][0]
+        item.update(differences(item["members"] + members[witness], params))
+        left, right = within.get(item["nodeid"], {}), within.get(witness, {})
+        item["differing_parameters"] = [
+            k
+            for k in item["differing_parameters"]
+            if k not in left or left[k] != right.get(k)
+        ]
+    return (
+        matrix,
+        checks,
+        {
+            "case_overlaps": findings,
+            "case_groups": families(findings),
+            "case_rows": folded,
+            "folded_parameters": {t: sorted(values) for t, values in within.items()},
+            "assertions": source,
+        },
+    )
 
 
 def row_keys(items, cases: str, axes) -> dict[str, str]:
