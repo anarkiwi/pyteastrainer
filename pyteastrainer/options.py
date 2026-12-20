@@ -13,6 +13,7 @@ BASELINE_KEYS = ("accepted", "slow")
 
 
 VALUED = {
+    "pysayme": (str, None, "FILE", "Join a PySayMe cross-test JSON report."),
     "order": (
         str,
         "count,time",

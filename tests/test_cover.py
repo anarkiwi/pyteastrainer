@@ -412,3 +412,14 @@ def test_checks_counts_what_a_test_asserts(tmp_path, body, count):
     assert checks(tmp_path, "test_x.py::test_it[case]") == count
     assert checks(tmp_path, "test_x.py::test_missing") == 1
     assert checks(tmp_path, "nowhere.py::test_it") == 1
+
+
+def test_shared_cost_is_paid_once_across_consumers():
+    m = _matrix([{0, 1}, {0}, {1}], cost=[6, 1, 1])
+    groups = [(3, ["t1", "t2"])]
+    assert _kept(m, cover.shared_cover(m, groups)) == ["t1", "t2"]
+    assert _kept(m, cover.shared_cover(m, groups + [(2, ["t2"])])) == ["t0"]
+    m.exempt[1] = True
+    assert _kept(m, cover.shared_cover(m, [(10, ["t1", "t2"])])) == ["t1", "t2"]
+    with pytest.raises(ValueError, match="nonnegative"):
+        cover.shared_cover(m, [(-1, ["t1"])])

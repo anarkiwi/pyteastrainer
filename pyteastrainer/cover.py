@@ -304,6 +304,40 @@ def min_cover(
     return Solution(x > 0.5, status, gap, optimal)
 
 
+def shared_cover(
+    m: Matrix, groups: Sequence[Tuple[float, Sequence[str]]], time_limit: float = 60.0
+) -> Solution:
+    """Minimise exclusive test time plus each used fixture's one-time charge."""
+    index = {t: i for i, t in enumerate(m.tests)}
+    n = len(index)
+    fees = np.array([fee for fee, _ in groups], float)
+    costs = np.r_[m.cost, fees]
+    if not np.isfinite(costs).all() or (costs < 0).any():
+        raise ValueError("exclusive and shared costs must be finite and nonnegative")
+    links = [(index[t], n + j) for j, (_, tests) in enumerate(groups) for t in tests]
+    users, fixtures = np.asarray(links, dtype=int).reshape(-1, 2).T
+    incidence = sparse.csr_matrix(
+        (
+            np.repeat([1.0, -1.0], len(links)),
+            (np.tile(np.arange(len(links)), 2), np.r_[users, fixtures]),
+        ),
+        shape=(len(links), len(costs)),
+    )
+    required = sparse.hstack(
+        [m.a.T, sparse.csr_matrix((m.a.shape[1], len(groups)))], format="csr"
+    )
+    integrality = np.r_[np.ones(n), np.zeros(len(groups))]
+    x, status, gap, optimal = _lexicographic(
+        [costs, integrality],
+        [LinearConstraint(required, lb=1), LinearConstraint(incidence, ub=0)],
+        integrality,
+        np.r_[m.exempt, np.zeros(len(groups))],
+        time_limit,
+        "pyteastrainer shared costs",
+    )
+    return Solution(x[:n] > 0.5, status, gap, optimal)
+
+
 def partial_cover(m: Matrix, fraction: float, time_limit: float = 60.0) -> Solution:
     """Least runtime, then fewest tests, covering at least ``fraction`` of element weight.
 

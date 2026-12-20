@@ -18,7 +18,8 @@ import coverage
 import numpy as np
 import pytest
 
-from . import __version__, cover, options
+from . import __version__, cover, options, review
+from .review import looks_like_test_file, row_keys
 from .exempt import CHECKED_KINDS, KINDS, NO_REASON, exemption
 from .fingerprint import checks, clear_cache, fingerprint_for, parametrize_groups
 from .isolate import import_all, reseed
@@ -46,7 +47,6 @@ TEST_FILE_OMIT = [
     "*/site-packages/*",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "*"),
 ]
-_SELF_DIR = os.path.dirname(os.path.abspath(__file__)).replace("\\", "/") + "/"
 NO_COVERAGE = (
     "covers no measured source: add the code it tests to --strain-source / --cov, "
     "or delete it"
@@ -58,53 +58,6 @@ EXEMPT_HINT = (
     "with strain_cases = function or strain_axes. strain_exempt(kind=..., reason=...) "
     "is for what is left (docs/adopting.md)."
 )
-
-
-def row_keys(items, cases: str, axes) -> Dict[str, str]:
-    """The row of every test that is not its own row. ``function`` folds a function's
-    cases into one. Otherwise the cases of a function that differ only in the axes
-    are one row, named by the ids they share."""
-    if cases == "function":
-        return {i.nodeid: i.nodeid.split("[", 1)[0] for i in items if "[" in i.nodeid}
-    groups: Dict[tuple, List[tuple]] = defaultdict(list)
-    for item in items:
-        spec = getattr(item, "callspec", None)
-        ids = getattr(spec, "_idlist", None)
-        if ids is None or not set(axes) & set(spec.params):
-            continue
-        rest = tuple(
-            (n, id(v)) for n, v in sorted(spec.params.items()) if n not in axes
-        )
-        base = item.nodeid.split("[", 1)[0]
-        groups[(base, len(ids), rest)].append((item.nodeid, ids))
-    out = {}
-    for (base, n, _), members in groups.items():
-        shared = [
-            members[0][1][k]
-            for k in range(n)
-            if len({ids[k] for _, ids in members}) == 1
-        ]
-        if len(members) > 1:
-            key = base + ("[" + "-".join(shared) + "]" if shared else "")
-            out.update({nodeid: key for nodeid, _ in members})
-    return out
-
-
-def looks_like_test_file(path: str, own: bool = True) -> bool:
-    """Whether ``path`` is test code or an installed package; ``own`` also counts this
-    plugin, which the plugin's tracer would otherwise measure when it is under the rootdir.
-    """
-    p = path.replace("\\", "/")
-    name = p.rsplit("/", 1)[-1]
-    return (
-        "/tests/" in p
-        or "/test/" in p
-        or name.startswith("test_")
-        or name.endswith("_test.py")
-        or name == "conftest.py"
-        or "/site-packages/" in p
-        or (own and p.startswith(_SELF_DIR))
-    )
 
 
 def _s(seconds: float) -> str:
@@ -142,12 +95,18 @@ class Recorder:
         self.current = ""
         self.active: Dict[int, str] = {}
         self.rows: Dict[str, str] = {}
+        self.axes: Dict[str, str] = {}
         self.caches: List[object] = []
         self.seed: Optional[int] = _opt(config, "seed")
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection_modifyitems(self, items) -> None:
-        self.rows = row_keys(items, _opt(self.config, "cases"), _axes(self.config))
+        self.axes = row_keys(items, "case", _axes(self.config))
+        self.rows = (
+            self.axes
+            if _opt(self.config, "cases") == "case"
+            else row_keys(items, "function", ())
+        )
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection(self) -> None:
@@ -234,6 +193,10 @@ class Recorder:
             report.strain_fixtures = sorted(keys)
         if item.nodeid in self.rows:
             report.strain_row = self.rows[item.nodeid]
+        if report.when == "call" and hasattr(item, "callspec"):
+            report.strain_params = review.parameters(item.callspec.params)
+        if item.nodeid in self.axes:
+            report.strain_axis_row = self.axes[item.nodeid]
         mark = item.get_closest_marker("strain_exempt")
         if mark is not None:
             report.strain_exempt = exemption(mark)
@@ -253,6 +216,8 @@ class Gate:
         self.bad: set = set()
         self.exempt: Dict[str, dict] = {}
         self.rows: Dict[str, str] = {}
+        self.axes: Dict[str, str] = {}
+        self.params: dict = {}
         self.fixtures: Dict[str, set] = defaultdict(set)
         self.recorder: Optional[Recorder] = None
         self.report: Optional[dict] = None
@@ -326,6 +291,10 @@ class Gate:
         row = getattr(report, "strain_row", None)
         if row is not None:
             self.rows[nid] = row
+        if hasattr(report, "strain_params"):
+            self.params[nid] = report.strain_params
+        if hasattr(report, "strain_axis_row"):
+            self.axes[nid] = report.strain_axis_row
         self.fixtures[nid].update(getattr(report, "strain_fixtures", ()))
         if report.failed or report.skipped or hasattr(report, "wasxfail"):
             self.bad.add(nid)
@@ -377,6 +346,8 @@ class Gate:
             "durations": dict(sorted(self.durations.items())),
             "fixtures": {t: sorted(k) for t, k in sorted(self.fixtures.items()) if k},
             "rows": dict(sorted(self.rows.items())),
+            "params": self.params,
+            "axis_rows": dict(sorted(self.axes.items())),
             "cases": _opt(self.config, "cases"),
             "axes": _axes(self.config),
             "split": _split(self.config),
@@ -389,7 +360,10 @@ class Gate:
         records = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
         self.passed, self.bad, self.exempt, self.rows = set(), set(), {}, {}
         self.durations, self.fixtures = defaultdict(float), defaultdict(set)
+        self.axes = {}
         for doc in records:
+            self.params.update(doc.get("params", {}))
+            self.axes.update(doc.get("axis_rows", {}))
             self.passed.update(doc["passed"])
             self.bad.update(doc["bad"])
             self.rows.update(doc.get("rows", {}))
@@ -486,16 +460,32 @@ class Gate:
             durations[self.rows.get(t, t)] += self.durations[t]
             if t in self.exempt:
                 exempt.setdefault(self.rows.get(t, t), self.exempt[t])
+        trace = _opt(cfg, "pysayme")
+        detail = trace or _opt(cfg, "report")
+        advice = {}
         m = cover.load(
             str(path),
             tests=members,
-            durations=durations,
-            exempt=exempt,
+            durations=self.durations if detail else durations,
+            exempt=self.exempt if detail else exempt,
             keep_file=lambda p: not looks_like_test_file(p, self.cov is not None),
             root=str(cfg.rootpath) + os.sep,
             shared=self.fixtures,
-            group=self.rows,
+            group=None if detail else self.rows,
         )
+        if detail:
+            advice = review.advise(
+                cfg.rootpath,
+                m,
+                self.axes,
+                self.params,
+                _resolve(cfg, trace) if trace else None,
+            )
+            self.notes.append(
+                f"advisory: {len(advice['case_overlaps'])} overlapping cases, "
+                f"{len(advice['computations'])} shared computation groups"
+            )
+            m = review.fold(m, self.rows, durations, exempt)
         m.checks = np.array([checks(cfg.rootpath, t) for t in m.tests], np.int64)
         baseline = self._baseline()
         base = baseline or {k: set() for k in BASELINE_KEYS}
@@ -602,6 +592,7 @@ class Gate:
             if t in self.rows:
                 folded[self.rows[t]].append(t)
         self.report = {
+            **advice,
             "version": __version__,
             "mode": "branch" if m.branch else "line",
             "source": self.source,

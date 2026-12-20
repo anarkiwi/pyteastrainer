@@ -40,8 +40,26 @@ def test_function_rows_judge_a_parametrized_test_whole(project):
     assert r.ret == 1
     by_case = _report(pytester)
     assert all("test_each[" in v for v in by_case["gate"]["violations"])
+    first, second = ("test_mod.py::test_each[1]", "test_mod.py::test_each[2]")
+    trace = {
+        "cross_tests": [
+            {"scopes": [first, second], "argument": None, "saving_s": 2},
+            {"scopes": [first, second], "argument": "seed", "saving_s": 0},
+            {"scopes": [first, "unknown"], "argument": None, "saving_s": 3},
+            {
+                "scopes": [first, "test_mod.py::test_neg"],
+                "argument": None,
+                "saving_s": 1,
+            },
+        ]
+    }
+    (pytester.path / "trace.json").write_text(json.dumps(trace), encoding="utf-8")
     r = pytester.runpytest(
-        "--strain", "--strain-cases", "function", "--strain-report", "r.json", *OFF
+        "--strain",
+        "--strain-cases=function",
+        "--strain-report=r.json",
+        "--strain-pysayme=trace.json",
+        *OFF,
     )
     assert r.ret == 1
     report = _report(pytester)
@@ -54,6 +72,16 @@ def test_function_rows_judge_a_parametrized_test_whole(project):
             f"test_mod.py::test_each[{n}]" for n in (-1, 0, 1, 2)
         ]
     }
+    (overlap,) = report["case_overlaps"]
+    assert overlap["nodeid"] == second and overlap["because_of"] == [first]
+    same, different, seed = report["computations"]
+    assert same["recommendation"] == "share_setup"
+    assert same["same_assertion_source"] and same["differing_parameters"] == ["n"]
+    assert overlap["differing_parameters"] == ["n"]
+    assert not different["same_assertion_source"] and different["coverage_overlap"] < 1
+    assert different["recommendation"] == "share_setup"
+    assert seed["recommendation"] == "inspect_inputs"
+
     r.stdout.fnmatch_lines(["2 passed tests cover * branches; 1 of them*"])
 
 
@@ -207,3 +235,28 @@ def test_plain():
         name + "test_plain",
     ]
     assert row_keys(items[:1], "case", ["backend"]) == {}
+
+
+def test_case_audit_folds_only_backend_and_reports_subset(project):
+    pytester = project("""
+@pytest.mark.parametrize("n", [1,2])
+def test_each(n):
+    assert classify(0) == "zero"
+    if n==2:
+        assert classify(1) == "pos"
+""")
+    pytester.makeconftest(BACKEND)
+    r = pytester.runpytest(
+        "--strain",
+        "--strain-cases=function",
+        "--strain-axis=backend",
+        "--strain-report=r.json",
+        *OFF,
+    )
+    assert r.ret == 0
+    report = _report(pytester)
+    (overlap,) = report["case_overlaps"]
+    assert overlap["kind"] == "subset"
+    assert overlap["nodeid"] == "test_mod.py::test_each[1]"
+    assert len(overlap["members"]) == 2
+    assert len(report["case_rows"]) == 2

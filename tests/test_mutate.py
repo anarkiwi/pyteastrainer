@@ -258,6 +258,7 @@ def test_subjects_are_covered_exempt_tests_of_the_kinds_or_the_named_tests():
             "d": "value",
         },
         "exempt_covered_by": {"a": ["r"], "b": ["r"], "c": ["r", "s"], "d": []},
+        "case_overlaps": [{"nodeid": "x[2]", "because_of": ["x[1]"]}],
         "actions": [{"nodeid": "f", "because_of": ["s"]}, {"nodeid": "g"}],
     }
     assert mutate.subjects(report, ["value", "differential"]) == [
@@ -271,6 +272,7 @@ def test_subjects_are_covered_exempt_tests_of_the_kinds_or_the_named_tests():
         ("g", []),
         ("nowhere", []),
     ]
+    assert mutate.subjects(report, [], ["x[2]"]) == [("x[2]", ["x[1]"])]
     assert not mutate.subjects({}, ["value"])
 
 

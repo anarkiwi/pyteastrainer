@@ -69,6 +69,7 @@ fails on a source change the tests covering it pass. See
 | `--strain-update-baseline` | | Write current findings and exempt tests to the baseline |
 | `--strain-strict-baseline` (`strain_strict_baseline`) | off | Baseline entries that are fixed or gone are RED |
 | `--strain-time-limit S` (`strain_time_limit`) | 60 | HiGHS seconds per solver stage |
+| `--strain-pysayme FILE` | none | Join [cross-test computation groups](docs/review.md) to the JSON report |
 | `--strain-report FILE` (`strain_report`) | none | JSON report |
 | `--strain-show N` / `--strain-show-slow N` | 20 / 3 | Action lines / advisory speed lines |
 | `--strain-warn-only` | | Report without changing the exit status |
