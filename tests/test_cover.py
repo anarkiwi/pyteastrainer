@@ -192,20 +192,26 @@ def test_explain_only_names_the_rivals_of_a_kept_test():
     assert alone == {0: ("union", [(1, 1), (2, 1)])}
 
 
-def test_load_folds_grouped_tests_into_one_row(tmp_path):
+@pytest.mark.parametrize("arcs", [True, False])
+def test_load_folds_grouped_tests_into_one_row(tmp_path, arcs):
     m = cover.load(
-        _db(tmp_path, True),
-        tests=["t.py::a", "t.py::b"],
+        _db(tmp_path, arcs),
+        tests=["t.py::a", "t.py::b", "t.py::consumer"],
         durations={"t.py::row": 3.0},
         exempt=["t.py::row"],
         keep_file=lambda p: not p.endswith("test_src.py"),
         root=str(tmp_path) + "/",
-        shared={"t.py::b": ["::fx"], "t.py::gone": ["::fx"]},
-        group={"t.py::a": "t.py::row", "t.py::b": "t.py::row", "t.py::gone": "t.py::x"},
+        shared={f"t.py::{t}": ["::fx"] for t in ("b", "consumer", "excluded", "gone")},
+        group={
+            "t.py::a": "t.py::row",
+            "t.py::b": "t.py::row",
+            "t.py::consumer": "t.py::only",
+        },
     )
-    assert m.tests == ["t.py::row"] and m.cost.tolist() == [3.0]
-    assert m.exempt.tolist() == [True] and m.elements == 5
-    assert cover.ranges(m, np.unique(m.column)) == ["src.py:1-4,9"]
+    assert m.tests == ["t.py::only", "t.py::row"] and m.cost.tolist() == [0.0, 3.0]
+    assert m.exempt.tolist() == [False, True] and m.elements == 5
+    assert cover.ranges(m, m.a.getrow(0).indices) == ["src.py:4"]
+    assert cover.ranges(m, m.a.getrow(1).indices) == ["src.py:1-4,9"]
 
 
 @pytest.mark.parametrize("arcs", [True, False])
@@ -290,7 +296,8 @@ def test_context_nodeid_strips_only_pytest_cov_phases():
 
 
 def test_cli_on_recorded_contexts(project, monkeypatch, capsys):
-    pytester = project("""
+    pytester = project(
+        """
 def test_neg():
     assert classify(-1) == "neg"
 
@@ -302,7 +309,8 @@ def test_all():
 
 def test_broken():
     assert classify(1) == "neg"
-""")
+""",
+    )
     monkeypatch.setenv("COVERAGE_FILE", str(pytester.path / "c.db"))
     monkeypatch.setenv("COVERAGE_CORE", "ctrace")
     pytester.runpytest_subprocess(
