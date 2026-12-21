@@ -1,3 +1,3 @@
 """pyteastrainer: strain the redundant tests out of a pytest suite."""
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"

@@ -142,17 +142,17 @@ def load(
     names = [context_nodeid(c) for _, c in ctx]
     own = [bool(n) and not n.startswith(SHARED) for n in names]
     excluded = sorted({n for n, o in zip(names, own) if o and _nodeid_key(n) in bad})
-    ok = [
-        o and (wanted is None or n in wanted) and _nodeid_key(n) not in bad
-        for n, o in zip(names, own)
-    ]
+
+    def eligible(name):
+        return (wanted is None or name in wanted) and _nodeid_key(name) not in bad
+
+    ok = [o and eligible(n) for n, o in zip(names, own)]
     live_tests = {n for n, k in zip(names, ok) if k}
+    live_tests.update(t for t in shared or () if eligible(t))
     rows_of = group or {}
     names = [rows_of.get(n, n) if k else n for n, k in zip(names, ok)]
-    test_names = np.unique(
-        np.array([n for n, k in zip(names, ok) if k], dtype=object).astype(str)
-    )
-    index = {s: i for i, s in enumerate(test_names.tolist())}
+    test_names = sorted({rows_of.get(t, t) for t in live_tests})
+    index = {s: i for i, s in enumerate(test_names)}
     users: Dict[str, List[int]] = {}
     for t, keys in (shared or {}).items():
         for k in keys if t in live_tests else ():
@@ -200,7 +200,7 @@ def load(
     )
     present = np.unique(t)
     a = a[present]
-    names_out = [str(s) for s in test_names[present]]
+    names_out = [test_names[i] for i in present]
     src = durations if durations is not None else {}
     cost = np.array(
         [src.get(s, times.get(_nodeid_key(s), 0.0)) for s in names_out], float
