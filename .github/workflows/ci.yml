@@ -24,6 +24,12 @@ jobs:
       - run: pip install -e .[test]
       - run: black --check .
       - run: pylint pyteastrainer tests
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pysayme
+          key: pysayme-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pysayme-${{ runner.os }}-
+      - run: pysayme check --behaviour
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -37,11 +43,11 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install -e .[test]
       - name: plugin tests
-        run: pytest -n auto --cov
+        run: pytest -n auto -p no:pysayme --cov
       - name: the gate on its own suite
         if: matrix.python == '3.12'
         run: >
-          pytest -n auto -o addopts= --cov --cov-branch --cov-context=test
+          pytest -n auto -o addopts= -p no:pysayme --cov --cov-branch --cov-context=test
           --cov-report= --cov-fail-under=0 --strain --strain-cases=function
           --strain-parametrize=warn --strain-baseline=.strain-baseline.json
           --strain-strict-baseline

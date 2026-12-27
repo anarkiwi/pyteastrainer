@@ -9,7 +9,7 @@ description = "pytest gate that fails when tests add no coverage, using an exact
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-dependencies = ["pytest>=8.2", "pysayme>=0.14.0", "coverage>=7.6", "numpy", "scipy>=1.11", "tqdm"]
+dependencies = ["pytest>=8.2", "pysayme>=0.15", "coverage>=7.6", "numpy", "scipy>=1.11", "tqdm"]
 classifiers = [
     "Framework :: Pytest",
     "Programming Language :: Python :: 3 :: Only",
@@ -38,6 +38,7 @@ markers = ["strain_exempt: mark built by the tests of the mark itself"]
 [tool.pysayme]
 roots = ["pyteastrainer", "tests"]
 behaviour = true
+vectorize = true
 strict-roots = true
 strict-reasons = true
 

@@ -70,7 +70,7 @@ does not establish that it is pure.
 
 ## Join PySayMe traces
 
-Pyteastrainer requires PySayMe 0.14 or newer. Record a representative selection in the same
+Pyteastrainer requires PySayMe 0.15 or newer. Record a representative selection in the same
 checkout and environment as the coverage run. Select pure helpers with
 `trace-pure` or `PYSAYME_TRACE_PURE`. A trace digests array data, so measure
 ordinary durations in a separate run.
